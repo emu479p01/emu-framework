@@ -81,7 +81,7 @@ Registry publication of two images is not atomic: an upload failure can still le
 
 ## Framework development
 
-The repository toolchain uses Node.js 24.22.1 and pnpm 11.25.0. See [Contributing](CONTRIBUTING.md) before proposing a change. The standard verification commands are:
+The repository toolchain uses Node.js 24.22.3 and pnpm 11.25.0. See [Contributing](CONTRIBUTING.md) before proposing a change. The standard verification commands are:
 
 ```console
 pnpm check:versions
