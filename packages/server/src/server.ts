@@ -566,8 +566,10 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
       return reply.status(404).send({ error: err.message });
     }
     const details = typeof err === 'object' && err !== null ? err : {};
-    const status = 'statusCode' in details && typeof details.statusCode === 'number'
-      ? details.statusCode
+    const rawStatus = 'statusCode' in details ? details.statusCode : undefined;
+    // Fastify 5 rejects non-HTTP status codes, which would bypass this handler's JSON shape.
+    const status = typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599
+      ? rawStatus
       : 500;
     const message = 'message' in details ? String(details.message) : String(err);
     return reply.status(status).send({ error: message });

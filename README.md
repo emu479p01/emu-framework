@@ -53,10 +53,11 @@ Update the Node.js runtime and production dependencies for security fixes. The p
 - Upgrade Fastify to 5.12.8 with `@fastify/cookie` 11, `@fastify/multipart` 10, and `@fastify/static` 11. Upgrade Nodemailer to 10.6.1, csv-parse to 7.0.3, ECharts to 6.1.0, Vue to 3.5.46, and AJV to 8.20.0.
 - Apply workspace overrides for `@fastify/busboy`, `fast-uri`, `brace-expansion`, and `uuid` to pick up patched transitive dependencies.
 - Update development dependencies within their existing major versions, including concurrently, `@vue/test-utils`, and `@types/nodemailer`.
+- Keep the JSON error response when a thrown error carries a non-HTTP status code; such errors now return 500 instead of Fastify's raw error payload.
 
 ### Breaking changes and migration
 
-Existing applications can upgrade with their current API integrations, metadata, and databases. TypeScript embedders of `@emu/server` now receive Fastify 5's `FastifyInstance` return type from `buildServer`.
+Existing applications can upgrade with their current API integrations, metadata, and databases. TypeScript embedders of `@emu/server` now receive Fastify 5's `FastifyInstance` return type from `buildServer`. Embedded charts use the ECharts 6 default color palette, so pie, donut, bar and line charts look different from 1.4.1; chart data and layout are unchanged. Two Fastify error messages changed wording (malformed JSON bodies and unsupported media types); their status codes and the `{ error }` shape are unchanged.
 
 ### Upgrade notes
 
@@ -64,7 +65,7 @@ Back up the data and designer databases together. Upgrade both the application a
 
 ### Validation
 
-Local validation on Node.js 24.22.3 and pnpm 11.25.0 passed the frozen-lockfile install, version and release policy checks, type checking, and production build. Of 350 automated tests, 349 passed (135 core, 163 server, 45 client, and 6 release policy) and one optional legacy-backup test was skipped. The production audit found zero advisories. The full audit reported 17 advisories in the development dependency graph. The persistent-database upgrade check from 1.3.0 to 1.4.2 passed, and the built app served the SPA, a static asset, and the expected API responses over HTTP. GitHub CI and both container image checks are required before merge. The release has not been published yet.
+Local validation on Node.js 24.22.3 and pnpm 11.25.0 passed the frozen-lockfile install, version and release policy checks, type checking, and production build. Of 354 automated tests, 353 passed (135 core, 167 server, 45 client, and 6 release policy) and one optional legacy-backup test was skipped. The production audit found zero advisories. The full audit reported 17 advisories in the development dependency graph. The persistent-database upgrade check from 1.3.0 to 1.4.2 passed, and the built app served the SPA, a static asset, and the expected API responses over HTTP. A manual HTTP comparison with 1.4.1 covered login cookies, attachment upload limits, CSV and Excel import and export, SMTP delivery to a local sink, JSON body limits and error statuses, and a Chromium check of all five embedded chart types. GitHub CI and both container image checks are required before merge. The release has not been published yet.
 
 ### Known issues
 
