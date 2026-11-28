@@ -555,7 +555,7 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
     return output;
   };
 
-  app.setErrorHandler((err, _req, reply) => {
+  app.setErrorHandler((err: unknown, _req, reply) => {
     if (err instanceof ValidationError || err instanceof DataEventCancelled) {
       return reply.status(422).send({ error: err.message });
     }
@@ -565,8 +565,12 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
     if (err instanceof MetadataError) {
       return reply.status(404).send({ error: err.message });
     }
-    const status = (err as { statusCode?: number }).statusCode ?? 500;
-    return reply.status(status).send({ error: err.message });
+    const details = typeof err === 'object' && err !== null ? err : {};
+    const status = 'statusCode' in details && typeof details.statusCode === 'number'
+      ? details.statusCode
+      : 500;
+    const message = 'message' in details ? String(details.message) : String(err);
+    return reply.status(status).send({ error: message });
   });
 
   // ---- auth ----
