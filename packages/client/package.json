@@ -1,6 +1,6 @@
 {
   "name": "@emu/client",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,15 +10,15 @@
   },
   "dependencies": {
     "@emu/core": "link:../core",
-    "echarts": "^5.6.0",
+    "echarts": "^6.1.0",
     "naive-ui": "^2.39.0",
     "pinia": "^2.2.2",
-    "vue": "^3.4.38",
+    "vue": "^3.5.46",
     "vue-router": "^4.4.3"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.1.2",
-    "@vue/test-utils": "^2.4.6",
+    "@vue/test-utils": "^2.6.0",
     "jsdom": "^26.1.0",
     "typescript": "^5.5.4",
     "vite": "^5.4.2",
