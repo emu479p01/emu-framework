@@ -1,6 +1,6 @@
 {
   "name": "@emu/server",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "type": "module",
   "main": "./src/index.ts",
   "exports": {
@@ -15,23 +15,23 @@
   },
   "dependencies": {
     "@emu/core": "link:../core",
-    "@fastify/cookie": "^9.4.0",
-    "@fastify/multipart": "^8.3.0",
-    "@fastify/static": "^7.0.4",
+    "@fastify/cookie": "^11.1.5",
+    "@fastify/multipart": "^10.1.9",
+    "@fastify/static": "^11.0.0",
     "better-sqlite3": "^12.11.1",
-    "csv-parse": "^5.5.6",
+    "csv-parse": "^7.0.3",
     "csv-stringify": "^6.5.1",
     "exceljs": "^4.4.0",
-    "fastify": "^4.28.1",
+    "fastify": "^5.12.8",
     "fflate": "0.8.3",
     "fontkit": "^2.0.4",
-    "nodemailer": "^9.0.3",
+    "nodemailer": "^10.6.1",
     "pdfmake": "^0.3.11"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
     "@types/node": "^20.14.0",
-    "@types/nodemailer": "^8.0.1",
+    "@types/nodemailer": "^8.0.2",
     "@types/pdfmake": "^0.3.3",
     "nodemon": "^3.1.4",
     "tsx": "^4.19.0",
