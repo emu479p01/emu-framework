@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:24.22.1-slim AS build
+FROM node:24.22.3-slim AS build
 WORKDIR /app
 
 RUN corepack enable && corepack prepare pnpm@11.25.0 --activate
@@ -20,7 +20,7 @@ RUN pnpm install --frozen-lockfile
 
 RUN pnpm build
 
-FROM node:24.22.1-slim AS runtime
+FROM node:24.22.3-slim AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \
