@@ -1,6 +1,6 @@
 import type { Database } from 'better-sqlite3';
 import type { MetadataRegistry } from '../metadata/registry.js';
-import type { TableMeta } from '../metadata/types.js';
+import { falseWhenUnsetBooleans, type TableMeta } from '../metadata/types.js';
 import { EventBus } from './events.js';
 import { HookRegistry, ValidationError, assertSynchronous } from './hooks.js';
 import { Record, type FieldValue } from './record.js';
@@ -139,6 +139,7 @@ export class DataContext {
     this.validateWrite(table, rec);
     this.events.emit(table.name, 'onInserting', rec, this);
 
+    defaultUnsetBooleans(table, rec);
     const now = new Date().toISOString();
     rec.set('createdAt', now).set('createdBy', this.session.user);
     rec.set('modifiedAt', now).set('modifiedBy', this.session.user);
@@ -162,6 +163,7 @@ export class DataContext {
     const originalAudit = this.db.prepare(`SELECT createdAt,createdBy FROM "${table.name}" WHERE id=?`).get(rec.id) as { createdAt: string | null; createdBy: string | null } | undefined;
     if (originalAudit) rec.set('createdAt', originalAudit.createdAt).set('createdBy', originalAudit.createdBy);
     rec.set('modifiedAt', new Date().toISOString()).set('modifiedBy', this.session.user);
+    defaultUnsetBooleans(table, rec);
 
     const cols = ['modifiedAt', 'modifiedBy', ...table.fields.map((f) => f.name)];
     const sql = `UPDATE "${table.name}" SET ${cols.map((c) => `"${c}" = ?`).join(', ')} WHERE id = ?`;
@@ -255,6 +257,11 @@ export class DataContext {
     }
     return normalize(value);
   }
+}
+
+/** An unset boolean is false: store 0 and keep the record in step with the row. */
+function defaultUnsetBooleans(table: TableMeta, rec: Record): void {
+  for (const field of falseWhenUnsetBooleans(table)) if (rec.get(field.name) === null || rec.get(field.name) === undefined) rec.set(field.name, 0);
 }
 
 /** SQLite cannot bind booleans — store as 0/1. */

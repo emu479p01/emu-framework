@@ -898,3 +898,12 @@ export function fieldsWithSystem(table: Pick<TableMeta, 'fields'>): FieldMeta[] 
   return [...table.fields, ...SYSTEM_FIELDS.filter((name) => !table.fields.some((f) => f.name === name)).map((name) => systemFieldMeta(name)!)];
 }
 export type SystemField = (typeof SYSTEM_FIELDS)[number];
+
+/**
+ * Boolean fields whose unset value is stored as false (0). A boolean inside a unique index keeps NULL,
+ * because SQLite treats NULLs in a unique index as distinct and apps may rely on that.
+ */
+export function falseWhenUnsetBooleans(table: TableMeta): FieldMeta[] {
+  const unique = new Set((table.indexes ?? []).filter((index) => index.unique).flatMap((index) => index.fields));
+  return table.fields.filter((field) => field.type === 'boolean' && !unique.has(field.name));
+}

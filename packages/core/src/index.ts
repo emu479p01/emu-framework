@@ -1,4 +1,4 @@
-export const CORE_VERSION = '1.4.2';
+export const CORE_VERSION = '1.4.3';
 
 export {
   Kernel,
@@ -26,7 +26,7 @@ export * from './metadata/workspace.js';
 export * from './metadata/reportLayout.js';
 export * from './metadata/localization.js';
 export { MetadataRegistry, MetadataError, normalizeLegacyArtifact } from './metadata/registry.js';
-export { syncSchema, type SyncResult } from './db/schemaSync.js';
+export { backfillUnsetBooleans, syncSchema, type SyncResult } from './db/schemaSync.js';
 export { DataContext, type SessionInfo } from './data/context.js';
 export { Record, type FieldValue } from './data/record.js';
 export { Query } from './data/query.js';
