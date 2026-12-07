@@ -27,6 +27,10 @@ function fieldMap(kernel: Kernel, view: ViewMeta): Map<string, FieldMeta | { nam
   return output;
 }
 
+function bindable(value: QueryValue): QueryValue {
+  return typeof value === 'boolean' ? (value ? 1 : 0) : value;
+}
+
 function convertParameter(type: string, value: string): QueryValue {
   if (!value.trim()) throw new ValidationError('View parameter cannot be blank');
   switch (type) {
@@ -73,7 +77,11 @@ function compile(
       if (parameter.required && requireParameters) throw new ValidationError(`Required View parameter '${parameter.name}' is missing`);
       continue;
     }
-    supplied.set(parameter.name, convertParameter(parameter.type, raw));
+    // A parameter used by an 'in' filter holds a comma-separated list; each entry is converted where it is used.
+    const listOnly = (view.filters ?? []).some((filter) => filter.operator === 'in'
+      && typeof filter.value === 'object' && filter.value !== null && !Array.isArray(filter.value)
+      && 'parameter' in filter.value && filter.value.parameter === parameter.name);
+    supplied.set(parameter.name, listOnly ? raw : convertParameter(parameter.type, raw));
   }
   const ref = (name: string) => {
     if (!fields.has(name)) throw new ValidationError(`Unknown View field '${name}'`);
@@ -113,16 +121,21 @@ function compile(
       if (raw === undefined || raw === '') continue;
       value = filter.operator === 'in' ? raw.split(',').map((entry) => convertParameter(parameter.type, entry.trim())) : supplied.get(parameter.name);
     } else value = filter.value;
+    // SQLite cannot bind JS booleans; boolean fields are stored as 0/1.
+    value = Array.isArray(value) ? value.map(bindable) : bindable(value as QueryValue);
+    const isBoolean = fields.get(filter.ref)?.type === 'boolean';
+    // Unset boolean fields may hold NULL in older rows; treat NULL as false.
+    const target = isBoolean ? `COALESCE(${ref(filter.ref)}, 0)` : ref(filter.ref);
     if (filter.operator === 'in') {
       const values = Array.isArray(value) ? value : [];
       if (values.length === 0) where.push('0=1');
-      else { where.push(`${ref(filter.ref)} IN (${values.map(() => '?').join(',')})`); parameters.push(...values); }
+      else { where.push(`${target} IN (${values.map(() => '?').join(',')})`); parameters.push(...values); }
     } else if (filter.operator === 'contains') {
       where.push(`${ref(filter.ref)} LIKE ? ESCAPE '\\'`);
       parameters.push(`%${String(value ?? '').replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}%`);
     } else if (value === null && filter.operator === 'eq') where.push(`${ref(filter.ref)} IS NULL`);
     else if (value === null && filter.operator === 'ne') where.push(`${ref(filter.ref)} IS NOT NULL`);
-    else { where.push(`${ref(filter.ref)} ${operators[filter.operator]} ?`); parameters.push(value as QueryValue); }
+    else { where.push(`${target} ${operators[filter.operator]} ?`); parameters.push(value as QueryValue); }
   }
   if (rowScope) {
     for (const source of [view.source, ...(view.joins ?? []).map((join) => ({ table: join.table, alias: join.alias }))]) {

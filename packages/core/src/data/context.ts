@@ -253,6 +253,8 @@ export class DataContext {
       if (!this.fieldEncryption) throw new ValidationError(`${table.name}.${field.name}: encryption is not configured`);
       return this.fieldEncryption.encrypt(value);
     }
+    // A boolean that was never set is false, not unknown.
+    if (field?.type === 'boolean' && (value === null || value === undefined)) return 0;
     return normalize(value);
   }
 }

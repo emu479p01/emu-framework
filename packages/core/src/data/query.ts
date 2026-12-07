@@ -12,6 +12,11 @@ interface Condition {
   value: FieldValue | FieldValue[];
 }
 
+/** SQLite cannot bind JS booleans. */
+function bindable(value: FieldValue): FieldValue {
+  return typeof value === 'boolean' ? (value ? 1 : 0) : value;
+}
+
 /**
  * Fluent query builder over one table:
  *   ctx.select('Member').where('memberNo', '=', 'M-001').firstOnly()
@@ -82,13 +87,16 @@ export class Query implements Iterable<Record> {
     let sql = `SELECT ${selectExpr} FROM "${this.table.name}"`;
     if (this.conditions.length > 0 || this.anyLike) {
       const clauses = this.conditions.map((c) => {
+        // Booleans are stored as 0/1 and an unset boolean (NULL) reads as false.
+        const isBoolean = this.table.fields.some((f) => f.name === c.field && f.type === 'boolean');
+        const column = isBoolean && c.op !== 'LIKE' ? `COALESCE("${c.field}", 0)` : `"${c.field}"`;
         if (c.op === 'IN') {
           const arr = Array.isArray(c.value) ? c.value : [c.value];
-          params.push(...arr);
-          return `"${c.field}" IN (${arr.map(() => '?').join(', ')})`;
+          params.push(...arr.map(bindable));
+          return `${column} IN (${arr.map(() => '?').join(', ')})`;
         }
-        params.push(c.value as FieldValue);
-        return `"${c.field}" ${c.op} ?`;
+        params.push(bindable(c.value as FieldValue));
+        return `${column} ${c.op} ?`;
       });
       if (this.anyLike) {
         clauses.push(`(${this.anyLike.fields.map((field) => `CAST("${field}" AS TEXT) LIKE ? COLLATE NOCASE`).join(' OR ')})`);

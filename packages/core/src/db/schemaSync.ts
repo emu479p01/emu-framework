@@ -86,6 +86,10 @@ function syncTable(db: Database, table: TableMeta, result: SyncResult): void {
         result.addedColumns.push(`${table.name}.${f.name}`);
       }
     }
+    // An unset boolean is false: backfill NULLs left by older writes or new columns.
+    for (const f of table.fields) {
+      if (f.type === 'boolean') db.prepare(`UPDATE "${table.name}" SET "${f.name}" = 0 WHERE "${f.name}" IS NULL`).run();
+    }
   }
 
   for (const idx of table.indexes ?? []) {
