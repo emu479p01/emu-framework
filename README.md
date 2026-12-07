@@ -4,7 +4,7 @@
 
 EmuFramework is a metadata-driven TypeScript framework for building and operating business applications. This repository contains the framework source, tests, container definitions, and release tooling. Installation guides, tutorials, usage instructions, and detailed reference material live in the separate [EmuFramework documentation repository](https://github.com/emu479p01/emu-framework-docs).
 
-Current framework version: **1.4.2**
+Current framework version: **1.4.3**
 
 ## What it provides
 
@@ -41,35 +41,40 @@ New framework releases use exactly three components: **`Major.Minor.Patch`**.
 The latest canonical English release note remains below because the release workflow copies this marked block into the GitHub Release. The [release-note archive](release-notes/README.md) contains historical notes and guidance for future releases.
 
 <!-- release-notes:start -->
-## PU — EmuFramework v1.4.2
+## PU — EmuFramework v1.4.3
 
 ### Summary
 
-Update the Node.js runtime and production dependencies for security fixes. The production dependency audit went from 75 advisories to zero.
+Fix View filters on boolean fields and store unset booleans as false. A View with a boolean filter such as `isPay eq false` failed with "SQLite3 can only bind numbers, strings, bigints, buffers, and null", and boolean fields that were never switched on were stored as NULL instead of 0.
+
+### Improvements
+
+- None.
 
 ### Fixes
 
-- Upgrade Node.js to 24.22.3 in the development toolchain, CI, release builds, and both container images. The supported Node.js range is `^22.23.5 || ^24.22.3`.
-- Upgrade Fastify to 5.12.8 with `@fastify/cookie` 11, `@fastify/multipart` 10, and `@fastify/static` 11. Upgrade Nodemailer to 10.6.1, csv-parse to 7.0.3, ECharts to 6.1.0, Vue to 3.5.46, and AJV to 8.20.0.
-- Apply workspace overrides for `@fastify/busboy`, `fast-uri`, `brace-expansion`, and `uuid` to pick up patched transitive dependencies.
-- Update development dependencies within their existing major versions, including concurrently, `@vue/test-utils`, and `@types/nodemailer`.
-- Keep the JSON error response when a thrown error carries a non-HTTP status code; such errors now return 500 instead of Fastify's raw error payload.
+- View filters with a literal `true` or `false` on a boolean field now run. `Query.where()` and the list API also accept JS booleans.
+- Unset boolean fields are stored as 0 (false) on insert and update, and the saved record holds the same value. Schema sync and app data restore replace existing NULL booleans with 0. A boolean column added to an existing table starts at the field's default.
+- `eq null` and `ne null` on a boolean field now mean false and true.
+- An `in` View filter bound to a numeric parameter (for example `param.status=0,1`) no longer fails with 422. A parameter shared by an `in` filter and another filter is converted and validated for each filter.
+- Booleans inside a unique index keep NULL when unset, so existing unique indexes stay valid; `eq false` still matches those rows.
 
 ### Breaking changes and migration
 
-Existing applications can upgrade with their current API integrations, metadata, and databases. TypeScript embedders of `@emu/server` now receive Fastify 5's `FastifyInstance` return type from `buildServer`. Embedded charts use the ECharts 6 default color palette, so pie, donut, bar and line charts look different from 1.4.1; chart data and layout are unchanged. Two Fastify error messages changed wording (malformed JSON bodies and unsupported media types); their status codes and the `{ error }` shape are unchanged.
+On the first start after the upgrade, NULL values in boolean columns become 0, except for columns that belong to a unique index. Applications that told NULL apart from false in raw SQL should check that logic. Adding a unique index later to a boolean column that already holds data can fail on duplicate `0` values; add the boolean field and its unique index together.
 
 ### Upgrade notes
 
-Back up the data and designer databases together. Upgrade both the application and updater images to 1.4.2, then check application and updater health. For source installations, use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
+Back up the data and designer databases together. Upgrade both the application and updater images to 1.4.3, then check application and updater health. For source installations, use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
 
 ### Validation
 
-Local validation on Node.js 24.22.3 and pnpm 11.25.0 passed the frozen-lockfile install, version and release policy checks, type checking, and production build. Of 354 automated tests, 353 passed (135 core, 167 server, 45 client, and 6 release policy) and one optional legacy-backup test was skipped. The production audit found zero advisories. The full audit reported 17 advisories in the development dependency graph. The persistent-database upgrade check from 1.3.0 to 1.4.2 passed, and the built app served the SPA, a static asset, and the expected API responses over HTTP. A manual HTTP comparison with 1.4.1 covered login cookies, attachment upload limits, CSV and Excel import and export, SMTP delivery to a local sink, JSON body limits and error statuses, and a Chromium check of all five embedded chart types. GitHub CI passed, including both container image builds and the runtime and restart health checks.
+Local validation on Node.js 24.23.0 and pnpm 11.25.0 passed the version and release policy checks, type checking, and production build. Of 386 automated tests, 385 passed (139 core, 196 server, 45 client, and 6 release policy) and one optional legacy-backup test was skipped. New tests run View filters for every field type (string, int, real, boolean, date, datetime, enum, reference) with literal and parameter values, LEFT JOIN rows, parameters shared by several filters, legacy NULL backfill, field defaults on new columns, and booleans inside unique indexes. GitHub CI and both container image checks are required before merge.
 
 ### Known issues
 
-Remaining advisories in the development dependency graph for Vite 5, Vitest 2, tinypool, esbuild, and glob/minimatch are deferred to a later FU.
+None.
+
 <!-- release-notes:end -->
 
 ## Repository structure
