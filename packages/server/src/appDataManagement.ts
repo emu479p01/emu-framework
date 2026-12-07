@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { strFromU8, unzipSync, Zip, ZipDeflate } from 'fflate';
-import { CORE_VERSION, type Kernel, type TableMeta } from '@emu/core';
+import { backfillUnsetBooleans, CORE_VERSION, type Kernel, type TableMeta } from '@emu/core';
 
 const APP_DATA_FORMAT = 'emuframework-app-data';
 const APP_DATA_SCHEMA_VERSION = 1;
@@ -227,6 +227,8 @@ function replaceData(kernel: Kernel, appName: string, rows: Map<string, Record<s
         }
       }
       result.tables.find((entry) => entry.name === table.name)!.inserted = tableRows.length;
+      // Packages exported before unset booleans were stored as 0 still carry NULLs.
+      backfillUnsetBooleans(kernel.db, table);
     }
     const violations = kernel.db.pragma('foreign_key_check') as unknown[];
     if (violations.length) throw new Error('Imported data failed foreign-key integrity validation');

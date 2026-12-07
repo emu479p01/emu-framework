@@ -57,5 +57,10 @@ describe('boolean fields', () => {
     ctx.newRecord('FLAGS_Item').setMany({ label: 'x' }).insert();
     expect(() => kernel.sync()).not.toThrow();
     expect(kernel.db.prepare('SELECT isDefault FROM "FLAGS_Item"').all()).toEqual([{ isDefault: null }, { isDefault: null }]);
+    ctx.newRecord('FLAGS_Item').setMany({ label: 'y', isDefault: true }).insert();
+    const labels = (query: ReturnType<typeof ctx.select>) => query.toArray().map((row) => row.f.label).sort();
+    expect(labels(ctx.select('FLAGS_Item').where('isDefault', '=', false))).toEqual(['x', 'x']);
+    expect(labels(ctx.select('FLAGS_Item').where('isDefault', '!=', true))).toEqual(['x', 'x']);
+    expect(labels(ctx.select('FLAGS_Item').where('isDefault', '=', true))).toEqual(['y']);
   });
 });

@@ -48,6 +48,13 @@ export interface SyncOptions {
   onlyTable?: string;
 }
 
+/** An unset boolean is false: replace NULLs left by older writes, raw restores or new columns with 0. */
+export function backfillUnsetBooleans(db: Database, table: TableMeta): void {
+  const booleans = falseWhenUnsetBooleans(table).map((f) => `"${f.name}"`);
+  if (!booleans.length) return;
+  db.prepare(`UPDATE "${table.name}" SET ${booleans.map((c) => `${c} = COALESCE(${c}, 0)`).join(', ')} WHERE ${booleans.map((c) => `${c} IS NULL`).join(' OR ')}`).run();
+}
+
 export function syncSchema(db: Database, registry: MetadataRegistry, options: SyncOptions = {}): SyncResult {
   // Preflight the entire registry before making any schema changes.
   for (const table of registry.allTables()) {
@@ -92,11 +99,7 @@ function syncTable(db: Database, table: TableMeta, result: SyncResult): void {
         result.addedColumns.push(`${table.name}.${f.name}`);
       }
     }
-    // An unset boolean is false: backfill NULLs left by older writes, raw restores or new columns.
-    const booleans = falseWhenUnsetBooleans(table).map((f) => `"${f.name}"`);
-    if (booleans.length) {
-      db.prepare(`UPDATE "${table.name}" SET ${booleans.map((c) => `${c} = COALESCE(${c}, 0)`).join(', ')} WHERE ${booleans.map((c) => `${c} IS NULL`).join(' OR ')}`).run();
-    }
+    backfillUnsetBooleans(db, table);
   }
 
   for (const idx of table.indexes ?? []) {

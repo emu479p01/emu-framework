@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { stringify } from 'csv-stringify/sync';
-import { SecurityError, ValidationError, fieldsWithSystem, storageField, type DataContext, type FieldMeta, type Kernel, type ViewMeta } from '@emu/core';
+import { SecurityError, ValidationError, falseWhenUnsetBooleans, fieldsWithSystem, storageField, type DataContext, type FieldMeta, type Kernel, type ViewMeta } from '@emu/core';
 
 interface ViewRouteDeps {
   userCtx(req: FastifyRequest): DataContext;
@@ -89,6 +89,12 @@ function compile(
     if (usedByIn) raw.split(',').forEach((entry) => convertParameter(parameter.type, entry.trim()));
     if (usedByScalar || !usedByIn) supplied.set(parameter.name, convertParameter(parameter.type, raw));
   }
+  const nullableBoolean = (name: string) => {
+    const [alias, field] = name.split('.');
+    const source = [view.source, ...(view.joins ?? [])].find((entry) => entry.alias === alias);
+    const table = source ? kernel.registry.getTable(source.table) : undefined;
+    return !!table && table.fields.some((f) => f.name === field && f.type === 'boolean') && !falseWhenUnsetBooleans(table).some((f) => f.name === field);
+  };
   const ref = (name: string) => {
     if (!fields.has(name)) throw new ValidationError(`Unknown View field '${name}'`);
     const [alias, field] = name.split('.');
@@ -141,7 +147,10 @@ function compile(
     else if (value === null && isBoolean && filter.operator === 'ne') where.push(`${ref(filter.ref)} <> 0`);
     else if (value === null && filter.operator === 'eq') where.push(`${ref(filter.ref)} IS NULL`);
     else if (value === null && filter.operator === 'ne') where.push(`${ref(filter.ref)} IS NOT NULL`);
-    else { where.push(`${ref(filter.ref)} ${operators[filter.operator]} ?`); parameters.push(value as QueryValue); }
+    else if (isBoolean && nullableBoolean(filter.ref) && ((filter.operator === 'eq' && value === 0) || (filter.operator === 'ne' && value === 1))) {
+      // Booleans inside a unique index keep NULL for unset; NULL still means false.
+      where.push(`(${ref(filter.ref)} IS NULL OR ${ref(filter.ref)} = 0)`);
+    } else { where.push(`${ref(filter.ref)} ${operators[filter.operator]} ?`); parameters.push(value as QueryValue); }
   }
   if (rowScope) {
     for (const source of [view.source, ...(view.joins ?? []).map((join) => ({ table: join.table, alias: join.alias }))]) {
