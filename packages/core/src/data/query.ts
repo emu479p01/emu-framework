@@ -1,5 +1,5 @@
 import type { TableMeta } from '../metadata/types.js';
-import { SYSTEM_FIELDS, storageField } from '../metadata/types.js';
+import { falseWhenUnsetBooleans, SYSTEM_FIELDS, storageField } from '../metadata/types.js';
 import { ValidationError } from './hooks.js';
 import type { FieldValue, Record } from './record.js';
 import type { DataContext } from './context.js';
@@ -10,6 +10,11 @@ interface Condition {
   field: string;
   op: Op;
   value: FieldValue | FieldValue[];
+}
+
+/** SQLite cannot bind JS booleans. */
+function bindable(value: FieldValue): FieldValue {
+  return typeof value === 'boolean' ? (value ? 1 : 0) : value;
 }
 
 /**
@@ -82,12 +87,21 @@ export class Query implements Iterable<Record> {
     let sql = `SELECT ${selectExpr} FROM "${this.table.name}"`;
     if (this.conditions.length > 0 || this.anyLike) {
       const clauses = this.conditions.map((c) => {
+        // Booleans are stored as 0/1; an unset boolean (null) means false.
+        const isBoolean = this.table.fields.some((f) => f.name === c.field && f.type === 'boolean');
+        const bind = (value: FieldValue) => bindable(isBoolean && value === null && c.op !== 'LIKE' ? false : value);
+        // Booleans inside a unique index keep NULL for unset; NULL still means false.
+        const nullable = isBoolean && !falseWhenUnsetBooleans(this.table).some((f) => f.name === c.field);
+        const scalar = c.op === 'IN' || c.op === 'LIKE' ? undefined : bind(c.value as FieldValue);
+        if (nullable && ((c.op === '=' && scalar === 0) || (c.op === '!=' && scalar === 1))) {
+          return `("${c.field}" IS NULL OR "${c.field}" = 0)`;
+        }
         if (c.op === 'IN') {
           const arr = Array.isArray(c.value) ? c.value : [c.value];
-          params.push(...arr);
+          params.push(...arr.map(bind));
           return `"${c.field}" IN (${arr.map(() => '?').join(', ')})`;
         }
-        params.push(c.value as FieldValue);
+        params.push(bind(c.value as FieldValue));
         return `"${c.field}" ${c.op} ?`;
       });
       if (this.anyLike) {

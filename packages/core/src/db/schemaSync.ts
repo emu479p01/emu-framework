@@ -1,5 +1,5 @@
 import type { Database } from 'better-sqlite3';
-import { SYSTEM_FIELD_ALIASES } from '../metadata/types.js';
+import { falseWhenUnsetBooleans, SYSTEM_FIELD_ALIASES } from '../metadata/types.js';
 import type { FieldMeta, TableMeta } from '../metadata/types.js';
 import type { MetadataRegistry } from '../metadata/registry.js';
 
@@ -24,6 +24,12 @@ function sqlType(field: FieldMeta): string {
   }
 }
 
+/** A boolean column added to existing rows starts at the field's default (false unless set). */
+function columnDefault(table: TableMeta, field: FieldMeta): string {
+  if (!falseWhenUnsetBooleans(table).includes(field)) return '';
+  return ` DEFAULT ${field.default === true || field.default === 1 ? 1 : 0}`;
+}
+
 const SYSTEM_COLUMNS_SQL = [
   'id INTEGER PRIMARY KEY AUTOINCREMENT',
   'createdAt TEXT',
@@ -40,6 +46,13 @@ export interface SyncResult {
 export interface SyncOptions {
   /** Only sync this specific table (e.g. FW_WebArtifact for designer.db). */
   onlyTable?: string;
+}
+
+/** An unset boolean is false: replace NULLs left by older writes, raw restores or new columns with 0. */
+export function backfillUnsetBooleans(db: Database, table: TableMeta): void {
+  const booleans = falseWhenUnsetBooleans(table).map((f) => `"${f.name}"`);
+  if (!booleans.length) return;
+  db.prepare(`UPDATE "${table.name}" SET ${booleans.map((c) => `${c} = COALESCE(${c}, 0)`).join(', ')} WHERE ${booleans.map((c) => `${c} IS NULL`).join(' OR ')}`).run();
 }
 
 export function syncSchema(db: Database, registry: MetadataRegistry, options: SyncOptions = {}): SyncResult {
@@ -82,10 +95,11 @@ function syncTable(db: Database, table: TableMeta, result: SyncResult): void {
     }
     for (const f of table.fields) {
       if (!existing.has(f.name)) {
-        db.exec(`ALTER TABLE "${table.name}" ADD COLUMN "${f.name}" ${sqlType(f)}`);
+        db.exec(`ALTER TABLE "${table.name}" ADD COLUMN "${f.name}" ${sqlType(f)}${columnDefault(table, f)}`);
         result.addedColumns.push(`${table.name}.${f.name}`);
       }
     }
+    backfillUnsetBooleans(db, table);
   }
 
   for (const idx of table.indexes ?? []) {
