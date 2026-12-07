@@ -14,7 +14,7 @@ describe('View filters bind every field type', () => {
   let app: FastifyInstance;
   let kernel: Kernel;
   let admin: { cookie: string };
-  const cases: Array<{ name: string; filter: Filter; parameters?: Parameter[]; query?: string; expected: string[] }> = [
+  const cases: Array<{ name: string; filter: Filter; extraFilters?: Filter[]; parameters?: Parameter[]; query?: string; expected: string[] }> = [
     { name: 'StringEq', filter: { ref: 't.code', operator: 'eq', value: 'A' }, expected: ['A'] },
     { name: 'StringContains', filter: { ref: 't.code', operator: 'contains', value: 'B' }, expected: ['B'] },
     { name: 'IntGt', filter: { ref: 't.qty', operator: 'gt', value: 1 }, expected: ['B'] },
@@ -35,6 +35,10 @@ describe('View filters bind every field type', () => {
     { name: 'ParamDate', filter: { ref: 't.day', operator: 'lt', value: { parameter: 'd' } }, parameters: [{ name: 'd', type: 'date' }], query: 'param.d=2027-02-01', expected: ['A', 'C'] },
     { name: 'ParamDateTime', filter: { ref: 't.at', operator: 'gte', value: { parameter: 'a' } }, parameters: [{ name: 'a', type: 'datetime' }], query: 'param.a=2027-01-02T00:00:00Z', expected: ['B', 'C'] },
     { name: 'ParamEnumIn', filter: { ref: 't.status', operator: 'in', value: { parameter: 's' } }, parameters: [{ name: 's', type: 'int' }], query: 'param.s=0,1', expected: ['A', 'B', 'C'] },
+    { name: 'ParamSharedInAndEq', filter: { ref: 't.flag', operator: 'eq', value: { parameter: 'f' } }, extraFilters: [{ ref: 't.flag', operator: 'in', value: { parameter: 'f' } }], parameters: [{ name: 'f', type: 'boolean' }], query: 'param.f=true', expected: ['A'] },
+    { name: 'ParamDateTimeSharedIn', filter: { ref: 't.at', operator: 'gte', value: { parameter: 'a' } }, extraFilters: [{ ref: 't.at', operator: 'in', value: { parameter: 'a' } }], parameters: [{ name: 'a', type: 'datetime' }], query: 'param.a=2027-01-02T00:00:00Z', expected: ['B'] },
+    { name: 'BoolEqNull', filter: { ref: 't.flag', operator: 'eq', value: null }, expected: ['B', 'C'] },
+    { name: 'BoolNeNull', filter: { ref: 't.flag', operator: 'ne', value: null }, expected: ['A'] },
     { name: 'ParamString', filter: { ref: 't.code', operator: 'eq', value: { parameter: 'c' } }, parameters: [{ name: 'c', type: 'string' }], query: 'param.c=C', expected: ['C'] },
   ];
 
@@ -61,21 +65,32 @@ describe('View filters bind every field type', () => {
         source: { table: 'ERP_Types', alias: 't' },
         columns: [{ name: 'code', expression: { type: 'field', ref: 't.code' } }],
         parameters: entry.parameters ?? [],
-        filters: [entry.filter],
+        filters: [entry.filter, ...(entry.extraFilters ?? [])],
         orderBy: [{ column: 'code', direction: 'asc' }],
       })),
+      {
+        kind: 'view', name: 'ERP_TypesByCustomerUnpaid', ...base,
+        source: { table: 'ERP_CustTable', alias: 'c' },
+        joins: [{ type: 'left', table: 'ERP_Types', alias: 't', on: [{ left: 'c.id', right: 't.customer' }] }],
+        columns: [{ name: 'customer', expression: { type: 'field', ref: 'c.name' } }, { name: 'code', expression: { type: 'field', ref: 't.code' } }],
+        filters: [{ ref: 't.flag', operator: 'eq', value: false }],
+        orderBy: [{ column: 'customer', direction: 'asc' }, { column: 'code', direction: 'asc' }],
+      },
     ] as AnyMeta[];
     expect(kernel.applyWebArtifacts([...fw, ...artifacts])).toEqual([]);
     kernel.sync();
     const ctx = kernel.context();
     const customer = ctx.newRecord('ERP_CustTable').setMany({ accountNum: 'C1', name: 'One' }).insert();
     const other = ctx.newRecord('ERP_CustTable').setMany({ accountNum: 'C2', name: 'Two' }).insert();
+    ctx.newRecord('ERP_CustTable').setMany({ accountNum: 'C3', name: 'Three (no rows)' }).insert();
     expect(customer.id).toBe(1);
     ctx.newRecord('ERP_Types').setMany({ code: 'A', qty: 1, price: 1.5, flag: true, day: '2027-01-15', at: '2027-01-01T08:00:00.000Z', status: 0, customer: customer.id }).insert();
     ctx.newRecord('ERP_Types').setMany({ code: 'B', qty: 5, price: 9.25, flag: false, day: '2027-02-01', at: '2027-01-02T00:00:00.000Z', status: 1, customer: customer.id }).insert();
     ctx.newRecord('ERP_Types').setMany({ code: 'C', price: 0, day: '2027-01-31', at: '2027-03-01T00:00:00.000Z', status: 0, customer: other.id }).insert();
-    // Simulate a row written before unset booleans were stored as 0.
+    // Simulate a row written before unset booleans were stored as 0; the next boot sync backfills it.
     kernel.db.prepare(`UPDATE "ERP_Types" SET flag = NULL WHERE code = 'C'`).run();
+    kernel.sync();
+    expect(kernel.db.prepare(`SELECT flag FROM "ERP_Types" WHERE code = 'C'`).get()).toEqual({ flag: 0 });
   });
 
   it('stores an unset boolean as 0 on insert', () => {
@@ -91,6 +106,17 @@ describe('View filters bind every field type', () => {
       expect(response.json().data.map((row: { code: string }) => row.code)).toEqual(entry.expected);
     });
   }
+
+  it('keeps LEFT JOIN rows without a match out of a boolean filter on the joined table', async () => {
+    const response = await app.inject({ method: 'GET', url: '/api/views/ERP_TypesByCustomerUnpaid/data', headers: admin });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json().data).toEqual([{ customer: 'One', code: 'B' }, { customer: 'Two', code: 'C' }]);
+  });
+
+  it('rejects a bad value for a parameter shared by an in filter and another filter', async () => {
+    const response = await app.inject({ method: 'GET', url: '/api/views/ERP_TypesParamSharedInAndEq/data?param.f=maybe', headers: admin });
+    expect(response.statusCode).toBe(422);
+  });
 
   it('lists filter booleans through the generic data API, treating legacy NULL as false', async () => {
     const response = await app.inject({ method: 'GET', url: '/api/data/ERP_Types?filter.flag.eq=false&sort=code', headers: admin });

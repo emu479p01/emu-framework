@@ -27,6 +27,12 @@ function fieldMap(kernel: Kernel, view: ViewMeta): Map<string, FieldMeta | { nam
   return output;
 }
 
+function parameterOf(value: unknown): string | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && 'parameter' in value
+    ? String((value as { parameter: string }).parameter)
+    : undefined;
+}
+
 function bindable(value: QueryValue): QueryValue {
   return typeof value === 'boolean' ? (value ? 1 : 0) : value;
 }
@@ -77,11 +83,11 @@ function compile(
       if (parameter.required && requireParameters) throw new ValidationError(`Required View parameter '${parameter.name}' is missing`);
       continue;
     }
-    // A parameter used by an 'in' filter holds a comma-separated list; each entry is converted where it is used.
-    const listOnly = (view.filters ?? []).some((filter) => filter.operator === 'in'
-      && typeof filter.value === 'object' && filter.value !== null && !Array.isArray(filter.value)
-      && 'parameter' in filter.value && filter.value.parameter === parameter.name);
-    supplied.set(parameter.name, listOnly ? raw : convertParameter(parameter.type, raw));
+    // Validate now so a bad value is a 422 before any SQL runs; each filter converts the value for its own operator.
+    const usedByIn = (view.filters ?? []).some((filter) => filter.operator === 'in' && parameterOf(filter.value) === parameter.name);
+    const usedByScalar = (view.filters ?? []).some((filter) => filter.operator !== 'in' && parameterOf(filter.value) === parameter.name);
+    if (usedByIn) raw.split(',').forEach((entry) => convertParameter(parameter.type, entry.trim()));
+    if (usedByScalar || !usedByIn) supplied.set(parameter.name, convertParameter(parameter.type, raw));
   }
   const ref = (name: string) => {
     if (!fields.has(name)) throw new ValidationError(`Unknown View field '${name}'`);
@@ -114,28 +120,28 @@ function compile(
   const operators: Record<string, string> = { eq: '=', ne: '<>', gt: '>', gte: '>=', lt: '<', lte: '<=' };
   for (const filter of view.filters ?? []) {
     let value: QueryValue | QueryValue[] | undefined;
-    if (typeof filter.value === 'object' && filter.value !== null && !Array.isArray(filter.value) && 'parameter' in filter.value) {
-      const parameterName = filter.value.parameter;
+    const parameterName = parameterOf(filter.value);
+    if (parameterName !== undefined) {
       const parameter = (view.parameters ?? []).find((entry) => entry.name === parameterName)!;
       const raw = query[`param.${parameter.name}`];
       if (raw === undefined || raw === '') continue;
       value = filter.operator === 'in' ? raw.split(',').map((entry) => convertParameter(parameter.type, entry.trim())) : supplied.get(parameter.name);
-    } else value = filter.value;
+    } else value = filter.value as QueryValue | QueryValue[];
     // SQLite cannot bind JS booleans; boolean fields are stored as 0/1.
     value = Array.isArray(value) ? value.map(bindable) : bindable(value as QueryValue);
     const isBoolean = fields.get(filter.ref)?.type === 'boolean';
-    // Unset boolean fields may hold NULL in older rows; treat NULL as false.
-    const target = isBoolean ? `COALESCE(${ref(filter.ref)}, 0)` : ref(filter.ref);
     if (filter.operator === 'in') {
       const values = Array.isArray(value) ? value : [];
       if (values.length === 0) where.push('0=1');
-      else { where.push(`${target} IN (${values.map(() => '?').join(',')})`); parameters.push(...values); }
+      else { where.push(`${ref(filter.ref)} IN (${values.map(() => '?').join(',')})`); parameters.push(...values); }
     } else if (filter.operator === 'contains') {
       where.push(`${ref(filter.ref)} LIKE ? ESCAPE '\\'`);
       parameters.push(`%${String(value ?? '').replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}%`);
-    } else if (value === null && filter.operator === 'eq') where.push(`${ref(filter.ref)} IS NULL`);
+    } else if (value === null && isBoolean && filter.operator === 'eq') where.push(`(${ref(filter.ref)} IS NULL OR ${ref(filter.ref)} = 0)`);
+    else if (value === null && isBoolean && filter.operator === 'ne') where.push(`${ref(filter.ref)} <> 0`);
+    else if (value === null && filter.operator === 'eq') where.push(`${ref(filter.ref)} IS NULL`);
     else if (value === null && filter.operator === 'ne') where.push(`${ref(filter.ref)} IS NOT NULL`);
-    else { where.push(`${target} ${operators[filter.operator]} ?`); parameters.push(value as QueryValue); }
+    else { where.push(`${ref(filter.ref)} ${operators[filter.operator]} ?`); parameters.push(value as QueryValue); }
   }
   if (rowScope) {
     for (const source of [view.source, ...(view.joins ?? []).map((join) => ({ table: join.table, alias: join.alias }))]) {

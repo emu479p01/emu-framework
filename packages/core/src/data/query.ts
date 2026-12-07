@@ -87,16 +87,16 @@ export class Query implements Iterable<Record> {
     let sql = `SELECT ${selectExpr} FROM "${this.table.name}"`;
     if (this.conditions.length > 0 || this.anyLike) {
       const clauses = this.conditions.map((c) => {
-        // Booleans are stored as 0/1 and an unset boolean (NULL) reads as false.
+        // Booleans are stored as 0/1; an unset boolean (null) means false.
         const isBoolean = this.table.fields.some((f) => f.name === c.field && f.type === 'boolean');
-        const column = isBoolean && c.op !== 'LIKE' ? `COALESCE("${c.field}", 0)` : `"${c.field}"`;
+        const bind = (value: FieldValue) => bindable(isBoolean && value === null && c.op !== 'LIKE' ? false : value);
         if (c.op === 'IN') {
           const arr = Array.isArray(c.value) ? c.value : [c.value];
-          params.push(...arr.map(bindable));
-          return `${column} IN (${arr.map(() => '?').join(', ')})`;
+          params.push(...arr.map(bind));
+          return `"${c.field}" IN (${arr.map(() => '?').join(', ')})`;
         }
-        params.push(bindable(c.value as FieldValue));
-        return `${column} ${c.op} ?`;
+        params.push(bind(c.value as FieldValue));
+        return `"${c.field}" ${c.op} ?`;
       });
       if (this.anyLike) {
         clauses.push(`(${this.anyLike.fields.map((field) => `CAST("${field}" AS TEXT) LIKE ? COLLATE NOCASE`).join(' OR ')})`);

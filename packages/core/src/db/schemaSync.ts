@@ -1,5 +1,5 @@
 import type { Database } from 'better-sqlite3';
-import { SYSTEM_FIELD_ALIASES } from '../metadata/types.js';
+import { falseWhenUnsetBooleans, SYSTEM_FIELD_ALIASES } from '../metadata/types.js';
 import type { FieldMeta, TableMeta } from '../metadata/types.js';
 import type { MetadataRegistry } from '../metadata/registry.js';
 
@@ -22,6 +22,12 @@ function sqlType(field: FieldMeta): string {
     case 'datetime':
       return 'TEXT';
   }
+}
+
+/** A boolean column added to existing rows starts at the field's default (false unless set). */
+function columnDefault(table: TableMeta, field: FieldMeta): string {
+  if (!falseWhenUnsetBooleans(table).includes(field)) return '';
+  return ` DEFAULT ${field.default === true || field.default === 1 ? 1 : 0}`;
 }
 
 const SYSTEM_COLUMNS_SQL = [
@@ -82,13 +88,14 @@ function syncTable(db: Database, table: TableMeta, result: SyncResult): void {
     }
     for (const f of table.fields) {
       if (!existing.has(f.name)) {
-        db.exec(`ALTER TABLE "${table.name}" ADD COLUMN "${f.name}" ${sqlType(f)}`);
+        db.exec(`ALTER TABLE "${table.name}" ADD COLUMN "${f.name}" ${sqlType(f)}${columnDefault(table, f)}`);
         result.addedColumns.push(`${table.name}.${f.name}`);
       }
     }
-    // An unset boolean is false: backfill NULLs left by older writes or new columns.
-    for (const f of table.fields) {
-      if (f.type === 'boolean') db.prepare(`UPDATE "${table.name}" SET "${f.name}" = 0 WHERE "${f.name}" IS NULL`).run();
+    // An unset boolean is false: backfill NULLs left by older writes, raw restores or new columns.
+    const booleans = falseWhenUnsetBooleans(table).map((f) => `"${f.name}"`);
+    if (booleans.length) {
+      db.prepare(`UPDATE "${table.name}" SET ${booleans.map((c) => `${c} = COALESCE(${c}, 0)`).join(', ')} WHERE ${booleans.map((c) => `${c} IS NULL`).join(' OR ')}`).run();
     }
   }
 
