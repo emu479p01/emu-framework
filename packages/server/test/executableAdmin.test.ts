@@ -152,6 +152,15 @@ describe('executable metadata requires FW_SystemAdminRole', () => {
     expect((await app.inject({ method: 'DELETE', url: '/api/designer/artifacts/model/web/Extra', headers: developer })).statusCode).toBe(200);
   });
 
+  it('requires AI scope for both the original and proposed app', async () => {
+    const token = await app.inject({ method: 'POST', url: '/api/system/ai-tokens', headers: admin, payload: { name: 'Other', apps: ['other'], scopes: ['propose'] } });
+    const response = await app.inject({ method: 'POST', url: '/api/v1/ai/proposals', headers: { authorization: `Bearer ${token.json().token}` }, payload: {
+      version: 1, baseRevision: (await snapshot()).revision, source: 'ai',
+      operations: [upsert({ ...fn, app: 'other', model: 'Core' })],
+    } });
+    expect(response.statusCode).toBe(403);
+  });
+
   it('shows the code diff before AI approval and restricts approval and rejection', async () => {
     const token = await app.inject({ method: 'POST', url: '/api/system/ai-tokens', headers: admin, payload: { name: 'Builder', apps: ['web'], scopes: ['inspect', 'propose'] } });
     const authorization = `Bearer ${token.json().token}`;

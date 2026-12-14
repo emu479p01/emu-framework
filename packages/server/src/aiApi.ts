@@ -44,9 +44,11 @@ function affectedApps(changeSet: MetadataChangeSet, current: MetadataArtifact[])
   const existing = new Map(current.map((artifact) => [artifact.name, artifact]));
   const apps = new Set<string>();
   for (const operation of changeSet.operations ?? []) {
-    const artifact = operation.op === 'upsert' ? operation.artifact : existing.get(operation.name);
-    if (!artifact) continue;
-    apps.add(artifact.kind === 'app' ? artifact.name : artifact.app ?? '');
+    const candidate = operation.op === 'upsert' ? operation.artifact : undefined;
+    const stored = existing.get(operation.op === 'upsert' ? operation.artifact.name : operation.name);
+    for (const artifact of [stored, candidate]) {
+      if (artifact) apps.add(artifact.kind === 'app' ? artifact.name : artifact.app ?? '');
+    }
   }
   apps.delete('');
   return apps;
