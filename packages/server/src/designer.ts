@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createMetadataPackage, mergeAppManifest, parseMetadataPackage, modelPackageOperations } from './metadataPackage.js';
 import { missingReportFonts } from './fontManager.js';
+import { assertExecutableChangesAllowed } from './executableGuard.js';
 
 const MAX_METADATA_PACKAGE_BYTES = 20 * 1024 * 1024;
 const METADATA_PACKAGE_TOO_LARGE = 'Package is too large (maximum 20 MB)';
@@ -241,6 +242,10 @@ export function registerDesignerRoutes(
     }
   };
 
+  /** Must run before any write: applying a candidate set already executes its scripts. */
+  const assertExecutable = (req: FastifyRequest, before: MetadataArtifact[], after: MetadataArtifact[]): void =>
+    assertExecutableChangesAllowed(designerScope(req), before, after);
+
   const catalogFor = (req: FastifyRequest) => {
     requireDesigner(req);
     const scope = designerScope(req);
@@ -407,6 +412,7 @@ export function registerDesignerRoutes(
       version: CORE_VERSION,
       revision: metadataRevision(artifacts),
       changeSets: { version: 1, previewTtlSeconds: 600, humanConfirmationRequired: true },
+      executableChanges: designerScope(req) === 'all',
       ai: { inspect: true, validate: true, apply: false, businessData: false, scripts: false },
       schemas: { artifact: metadataArtifactSchema, changeSet: metadataChangeSetSchema },
     };
@@ -580,6 +586,7 @@ export function registerDesignerRoutes(
       operations,
     };
     const preview = previewMetadataChangeSet(kernel, stored, changeSet, { allowScripts: true });
+    assertExecutable(req, stored, preview.candidateArtifacts);
     if (!preview.valid) return reply.status(422).send(preview);
     const previewId = randomUUID();
     previews.set(previewId, { actor, expiresAt: Date.now() + 10 * 60_000, changeSet, preview });
@@ -598,8 +605,10 @@ export function registerDesignerRoutes(
     assertChangeSetScope(req, req.body);
     const allowScripts = req.body.source === 'designer';
     const validationStartedAt = performance.now();
-    const preview = previewMetadataChangeSet(kernel, loadStored(kernel), req.body, { allowScripts });
+    const stored = loadStored(kernel);
+    const preview = previewMetadataChangeSet(kernel, stored, req.body, { allowScripts });
     lastMetadataValidationMs = performance.now() - validationStartedAt;
+    assertExecutable(req, stored, preview.candidateArtifacts);
     if (!preview.valid) return reply.status(422).send(preview);
     const previewId = randomUUID();
     previews.set(previewId, { actor, expiresAt: Date.now() + 10 * 60_000, changeSet: req.body, preview });
@@ -619,9 +628,11 @@ export function registerDesignerRoutes(
         return reply.status(400).send({ error: 'High-risk changes require separate confirmation' });
       }
       assertChangeSetScope(req, cached.changeSet);
-      if (metadataRevision(loadStored(kernel)) !== cached.preview.baseRevision) {
+      const stored = loadStored(kernel);
+      if (metadataRevision(stored) !== cached.preview.baseRevision) {
         return reply.status(409).send({ error: 'Workspace changed; validate the change set again' });
       }
+      assertExecutable(req, stored, cached.preview.candidateArtifacts);
       kernel.applyWebArtifactsAtomic(cached.preview.candidateArtifacts as unknown as AnyMeta[], () => {
       saveCandidate(cached.preview.candidateArtifacts);
       kernel.designerDb.prepare(`
@@ -673,6 +684,7 @@ export function registerDesignerRoutes(
         return reply.status(409).send({ error: `Artifact '${name}' already exists` });
       }
       const candidates = [...stored, artifact];
+      assertExecutable(req, stored, candidates);
       const errors = kernel.applyWebArtifacts(candidates as unknown as AnyMeta[]);
       const own = errors.find((error) => error.name === name);
       if (own) {
@@ -709,8 +721,10 @@ export function registerDesignerRoutes(
       }
 
       // candidate set = stored artifacts with this one upserted
-      const candidates = loadStored(kernel).filter((a) => a.name !== name);
-      candidates.push(artifact);
+      const stored = loadStored(kernel);
+      const candidates = stored.filter((a) => a.name !== name);
+      candidates.push(artifact as MetadataArtifact);
+      assertExecutable(req, stored, candidates);
 
       const errors = kernel.applyWebArtifacts(candidates as unknown as AnyMeta[]);
       const own = errors.find((e) => e.name === name);
@@ -744,6 +758,9 @@ export function registerDesignerRoutes(
         const stored = row ? (JSON.parse(row.f.json as string) as { app?: string }) : {};
         assertScope(req, { kind, name, app: stored.app });
       }
+      const before = loadStored(kernel);
+      assertExecutable(req, before, before.filter((artifact) =>
+        artifact.name !== name && !(kind === 'app' && 'app' in artifact && artifact.app === name)));
 
       if (kind === 'app') {
         if (name === 'system') return reply.status(400).send({ error: 'Cannot delete system app' });
@@ -820,8 +837,16 @@ export function registerDesignerRoutes(
       const manifestDiagnostics = validateMetadataArtifact({ ...manifest, kind: 'app', name: appName });
       if (manifestDiagnostics.length) return reply.status(422).send({ error: 'Model does not match the metadata schema', diagnostics: manifestDiagnostics });
 
-      const all = ctx.select('FW_WebArtifact').toArray();
       const changedLayer = oldLayer && oldLayer !== layer;
+      const before = loadStored(kernel);
+      assertExecutable(req, before, before.map((artifact) => {
+        if (artifact.name === appName) return manifest as MetadataArtifact;
+        return changedLayer && 'app' in artifact && artifact.app === appName && artifact.model === model
+          ? { ...artifact, layer: layer as 'CUS' } as MetadataArtifact
+          : artifact;
+      }));
+
+      const all = ctx.select('FW_WebArtifact').toArray();
       for (const row of all) {
         if (row.f.name === appName) {
           row.set('json', JSON.stringify(manifest));
@@ -854,6 +879,13 @@ export function registerDesignerRoutes(
       if (app === 'system') return reply.status(400).send({ error: 'Cannot modify system models' });
       if (kernel.registry.loadedApps().find(a => a.name === app)?.models?.find(m => m.name === model)?.license) return reply.status(422).send({ error: 'Cannot remove a licensed model through ordinary customization' });
       assertScope(req, { app });
+
+      const before = loadStored(kernel);
+      assertExecutable(req, before, before
+        .filter((artifact) => !('app' in artifact && artifact.app === app && artifact.model === model))
+        .map((artifact) => artifact.kind === 'app' && artifact.name === app
+          ? { ...artifact, models: artifact.models?.filter((entry) => entry.name !== model) }
+          : artifact));
 
       const ctx = kernel.designerContext();
       const all = ctx.select('FW_WebArtifact').toArray();

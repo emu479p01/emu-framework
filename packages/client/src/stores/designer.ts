@@ -39,27 +39,32 @@ export interface CustomizationChain {
   effective: Artifact;
   warnings: string[];
 }
+/** Kinds that run on the server; only FW_SystemAdminRole may change them. */
+export const EXECUTABLE_KINDS = new Set(['script', 'scriptExtension', 'function', 'functionExtension']);
+
 const emptyCatalog = (): DesignerCatalog => ({ tables: [], enums: [], forms: [], menus: [], privileges: [], duties: [], roles: [], scripts: [], functions: [], reports: [], views: [], charts: [], dataEntities: [], translations: [] });
 
 export const useDesigner = defineStore('designer', {
-  state: () => ({ artifacts: [] as WebArtifactEntry[], apps: [] as DesignerApp[], catalog: emptyCatalog(), loaded: false }),
+  state: () => ({ artifacts: [] as WebArtifactEntry[], apps: [] as DesignerApp[], catalog: emptyCatalog(), loaded: false, canChangeExecutables: false }),
   getters: {
     byKind: (s) => (kind: string) => s.artifacts.filter((a) => a.kind === kind),
     get: (s) => (name: string) => s.artifacts.find((a) => a.name === name),
   },
   actions: {
     async load() {
-      const [res, catalogRes] = await Promise.all([
+      const [res, catalogRes, capabilities] = await Promise.all([
         api.get<{ artifacts: WebArtifactEntry[]; apps: DesignerApp[] }>('/api/designer/artifacts?includeCatalog=false&limit=5000'),
         api.get<{ catalog: DesignerCatalog }>('/api/designer/catalog'),
+        api.get<{ executableChanges?: boolean }>('/api/designer/capabilities'),
       ]);
+      this.canChangeExecutables = capabilities.executableChanges === true;
       this.artifacts = res.artifacts;
       this.apps = res.apps ?? [];
       this.catalog = catalogRes.catalog ?? emptyCatalog();
       this.loaded = true;
     },
     async save(artifact: Artifact) {
-      if (artifact.kind === 'script' || artifact.kind === 'scriptExtension' || artifact.kind === 'function' || artifact.kind === 'functionExtension') {
+      if (EXECUTABLE_KINDS.has(artifact.kind)) {
         if (!window.confirm('Executable scripts can change data and server behavior. Review the code carefully and confirm this high-risk change.')) {
           return false;
         }

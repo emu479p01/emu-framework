@@ -23,7 +23,7 @@ import {
   useDialog,
   useMessage,
 } from 'naive-ui';
-import { useDesigner } from '../../stores/designer';
+import { useDesigner, EXECUTABLE_KINDS } from '../../stores/designer';
 import { api, ApiError } from '../../api';
 import type { MetadataPackagePreview } from '../../api';
 import DeploymentDetails from '../../components/DeploymentDetails.vue';
@@ -279,6 +279,10 @@ async function handleSaveModel() {
 }
 
 // ---- new artifact dropdown ----
+function canChangeKind(kind: string): boolean {
+  return designer.canChangeExecutables || !EXECUTABLE_KINDS.has(kind);
+}
+
 const NEW_KINDS = [
   { key: 'table', label: 'Table (+ form + menu)' },
   { key: 'enum', label: 'Enum' },
@@ -311,6 +315,11 @@ const NEW_KINDS = [
   { type: 'divider' as const, key: 'd3' },
   { key: 'app', label: 'App' },
 ];
+
+// Without executable rights the script/function group and its divider are left out.
+const newKindOptions = computed(() => designer.canChangeExecutables
+  ? NEW_KINDS
+  : NEW_KINDS.filter((option) => canChangeKind(option.key) && option.key !== 'd2'));
 
 const KIND_ORDER = [
   'table', 'enum', 'form', 'menu', 'view', 'chart', 'privilege', 'duty', 'role', 'script', 'function', 'report',
@@ -486,7 +495,7 @@ async function onReload() {
         <n-button text @click="onReload" :loading="reloading">
           Sync from disk
         </n-button>
-        <n-dropdown v-if="selectedApp !== 'system'" trigger="click" :options="NEW_KINDS" @select="onNew">
+        <n-dropdown v-if="selectedApp !== 'system'" trigger="click" :options="newKindOptions" @select="onNew">
           <n-button type="primary" data-testid="designer-new">
             + New
           </n-button>
@@ -691,7 +700,7 @@ async function onReload() {
                     <n-button text size="tiny" class="icon-btn" title="Edit" @click="editArtifact(a.kind, a.name)">
                       ✎
                     </n-button>
-                    <n-button text size="tiny" class="icon-btn icon-btn-danger" title="Delete" @click="remove(a.kind, a.name)">
+                    <n-button v-if="canChangeKind(a.kind)" text size="tiny" class="icon-btn icon-btn-danger" title="Delete" @click="remove(a.kind, a.name)">
                       ✕
                     </n-button>
                   </n-space>
