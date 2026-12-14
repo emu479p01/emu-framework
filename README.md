@@ -4,7 +4,7 @@
 
 EmuFramework is a metadata-driven TypeScript framework for building and operating business applications. This repository contains the framework source, tests, container definitions, and release tooling. Installation guides, tutorials, usage instructions, and detailed reference material live in the separate [EmuFramework documentation repository](https://github.com/emu479p01/emu-framework-docs).
 
-Current framework version: **1.4.3**
+Current framework version: **1.4.4**
 
 ## What it provides
 
@@ -41,40 +41,44 @@ New framework releases use exactly three components: **`Major.Minor.Patch`**.
 The latest canonical English release note remains below because the release workflow copies this marked block into the GitHub Release. The [release-note archive](release-notes/README.md) contains historical notes and guidance for future releases.
 
 <!-- release-notes:start -->
-## PU — EmuFramework v1.4.3
+## PU — EmuFramework v1.4.4
 
 ### Summary
 
-Fix View filters on boolean fields and store unset booleans as false. A View with a boolean filter such as `isPay eq false` failed with "SQLite3 can only bind numbers, strings, bigints, buffers, and null", and boolean fields that were never switched on were stored as NULL instead of 0.
+Framework administrators now control changes to executable Designer content. This update also revises migrated Designer access, limits login attempts and restricts updater access to Docker.
 
 ### Improvements
 
-- None.
+- Review code differences before approving AI proposals.
+- Review revoked customization grants in Security Users and restore access individually where appropriate.
 
 ### Fixes
 
-- View filters with a literal `true` or `false` on a boolean field now run. `Query.where()` and the list API also accept JS booleans.
-- Unset boolean fields are stored as 0 (false) on insert and update, and the saved record holds the same value. Schema sync and app data restore replace existing NULL booleans with 0. A boolean column added to an existing table starts at the field's default.
-- `eq null` and `ne null` on a boolean field now mean false and true.
-- An `in` View filter bound to a numeric parameter (for example `param.status=0,1`) no longer fails with 422. A parameter shared by an `in` filter and another filter is converted and validated for each filter.
-- Booleans inside a unique index keep NULL when unset, so existing unique indexes stay valid; `eq false` still matches those rows.
+- Designer and AI approvals enforce code permissions on the server. Rejecting a proposal also requires access to its scope.
+- Login requests are limited to 10 per minute per IP address. Five failed attempts lock the account for 15 minutes.
+- The updater checks the installed version, validates restore files and state, and uses timing-safe token comparison.
 
 ### Breaking changes and migration
 
-On the first start after the upgrade, NULL values in boolean columns become 0, except for columns that belong to a unique index. Applications that told NULL apart from false in raw SQL should check that logic. Adding a unique index later to a boolean column that already holds data can fail on duplicate `0` values; add the boolean field and its unique index together.
+Only framework administrators can create, change or delete scripts, functions and their extensions. This also applies when removing an app or model would delete code or changing a layer would alter execution. Existing code continues to run. Designers can still edit forms with the appropriate access. Regranting customization access does not grant code authoring rights.
+
+On first startup the migration revokes customization grants marked as migration-created for non-administrators. Review the affected users after startup. Administrator-assigned grants remain in place.
 
 ### Upgrade notes
 
-Back up the data and designer databases together. Upgrade both the application and updater images to 1.4.3, then check application and updater health. For source installations, use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
+1. Back up the data and Designer databases together, along with file and archive storage. Record the current volume names.
+2. For Docker deployments, update the Compose definition as well as both images. Preserve existing volume names and secrets. Deploy the pinned socket proxy with the updater and application at 1.4.4. Keep the proxy on its private network.
+3. For source installations, use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
+4. Behind a reverse proxy, set `EMU_TRUST_PROXY` to trusted proxy addresses or CIDRs, or a fixed hop count where every request follows the same route. The default trusts no proxy. The value `true` is rejected. IP limits apply per server process.
+5. Check application and updater health, review Designer access and verify that login limits work with your reverse proxy. The updater refuses downgrades and updates from an unknown version by default.
 
 ### Validation
 
-Local validation on Node.js 24.23.0 and pnpm 11.25.0 passed the version and release policy checks, type checking, and production build. Of 386 automated tests, 385 passed (139 core, 196 server, 45 client, and 6 release policy) and one optional legacy-backup test was skipped. New tests run View filters for every field type (string, int, real, boolean, date, datetime, enum, reference) with literal and parameter values, LEFT JOIN rows, parameters shared by several filters, legacy NULL backfill, field defaults on new columns, and booleans inside unique indexes. GitHub CI and both container image checks are required before merge.
+Run version and release checks, type checking, automated tests, production builds and the Docker integration checks before deployment.
 
 ### Known issues
 
-None.
-
+Existing scripts still run with server privileges. Review stored code and limit administrator access. The Docker proxy limits API access but cannot validate all container creation settings. The updater still shares the application data volume.
 <!-- release-notes:end -->
 
 ## Repository structure

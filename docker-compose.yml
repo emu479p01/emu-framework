@@ -1,6 +1,6 @@
 services:
   app:
-    image: ghcr.io/emu479p01/emu-framework:${EMU_VERSION:-1.4.3}
+    image: ghcr.io/emu479p01/emu-framework:${EMU_VERSION:-1.4.4}
     container_name: emuframework-app
     ports:
       - "${PORT:-3399}:3399"
@@ -13,6 +13,7 @@ services:
       EMU_ARCHIVE_STORAGE_PATH: /archive
       EMU_RESTORE_STAGE_DIR: ${EMU_RESTORE_STAGE_DIR:-${EMU_BACKUP_DIR:-/data/backups}/restore-jobs}
       EMU_SECURE_COOKIES: ${EMU_SECURE_COOKIES:-}
+      EMU_TRUST_PROXY: ${EMU_TRUST_PROXY:-false}
       EMU_DEPLOYMENT_MODE: docker
       EMU_UPDATER_URL: http://updater:3400
       EMU_UPDATER_TOKEN: ${EMU_UPDATER_TOKEN:?Set EMU_UPDATER_TOKEN in .env}
@@ -31,7 +32,7 @@ services:
   updater:
     depends_on:
       - docker-socket-proxy
-    image: ghcr.io/emu479p01/emu-framework-updater:${EMU_VERSION:-1.4.3}
+    image: ghcr.io/emu479p01/emu-framework-updater:${EMU_VERSION:-1.4.4}
     container_name: emuframework-updater
     environment:
       EMU_UPDATER_TOKEN: ${EMU_UPDATER_TOKEN:?Set EMU_UPDATER_TOKEN in .env}
