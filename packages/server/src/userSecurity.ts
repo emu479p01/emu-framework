@@ -91,6 +91,13 @@ export function registerUserSecurityRoutes(
     return { data: users.map((user) => ({ ...user, enabled: Boolean(user.enabled), ...rowsFor(user.id) })) };
   });
 
+  /** Customize grants removed by the v1.4.4 migration, for review and regrant in the users editor. */
+  app.get('/api/system/security/access-revocations', (req) => {
+    deps.requireAdmin(req);
+    const data = kernel.db.prepare('SELECT id, userId, username, appName, revokedAt FROM "FW_AccessRevocationAudit" ORDER BY username, appName').all();
+    return { data };
+  });
+
   app.post<{ Body: UserInput }>('/api/system/security/users', (req, reply) => {
     const actor = deps.requireAdmin(req);
     const username = String(req.body?.username ?? '').trim();

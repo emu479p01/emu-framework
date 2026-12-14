@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
 
+ARG EMU_VERSION=unknown
+
 FROM node:24.22.3-slim AS build
 WORKDIR /app
 
@@ -22,6 +24,8 @@ RUN pnpm build
 
 FROM node:24.22.3-slim AS runtime
 WORKDIR /app
+ARG EMU_VERSION
+LABEL org.opencontainers.image.version=$EMU_VERSION
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \

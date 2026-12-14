@@ -18,7 +18,7 @@ import {
   NTabPane,
   useMessage,
 } from 'naive-ui';
-import { useDesigner, type Artifact, type CustomizationChain } from '../../stores/designer';
+import { useDesigner, EXECUTABLE_KINDS, type Artifact, type CustomizationChain } from '../../stores/designer';
 import { useMeta } from '../../stores/meta';
 import { t } from '../../i18n';
 import { normalizeLocale } from '@emu/core/browser';
@@ -54,6 +54,7 @@ const message = useMessage();
 const isNew = computed(() => props.name === undefined);
 const isExtension = computed(() => props.kind.endsWith('Extension'));
 const isSystemArtifact = computed(() => selectedApp.value === 'system' || artifact.value.app === 'system' || artifact.value.name.startsWith('FW_'));
+const executableReadOnly = computed(() => EXECUTABLE_KINDS.has(props.kind) && !designer.canChangeExecutables);
 const busy = ref(false);
 const saveError = ref('');
 const jsonText = ref('');
@@ -734,16 +735,17 @@ function back() { window.history.length > 1 ? router.back() : router.push({ path
       <h2 style="margin: 0">{{ isNew ? `New ${kind}` : `${kind}: ${name}` }}</h2>
       <n-space>
         <n-button @click="back">Back</n-button>
-        <n-button type="primary" :loading="busy" :disabled="isSystemArtifact" data-testid="designer-save" @click="save">Save</n-button>
+        <n-button type="primary" :loading="busy" :disabled="isSystemArtifact || executableReadOnly" data-testid="designer-save" @click="save">Save</n-button>
       </n-space>
     </n-space>
 
     <n-alert v-if="saveError" type="error" title="Object could not be saved" closable style="margin-bottom:16px;white-space:pre-line" @close="saveError=''">{{ saveError }}</n-alert>
     <n-alert v-if="legacyExtensionWarning" type="warning" title="Legacy extension name" style="margin-bottom:16px">{{ legacyExtensionWarning }}</n-alert>
     <n-alert v-if="isSystemArtifact" type="info" title="Framework — Read-only" style="margin-bottom:16px">System metadata can be inspected by a System Administrator, but cannot be edited, deleted, imported, exported, or extended.</n-alert>
+    <n-alert v-if="executableReadOnly" type="info" title="Executable code — Read-only" style="margin-bottom:16px">Only a framework administrator (FW_SystemAdminRole) can add, change or delete scripts and functions.</n-alert>
     <n-tabs v-model:value="activeTab" type="line">
       <n-tab-pane v-if="DESIGN_KINDS.has(kind)" name="design" tab="Design">
-        <n-form label-placement="top" style="max-width: 960px">
+        <n-form label-placement="top" style="max-width: 960px" :disabled="executableReadOnly">
           <n-space vertical :size="12">
             <!-- Header: name, label, app selector -->
             <n-card size="small">
@@ -1245,7 +1247,7 @@ function back() { window.history.length > 1 ? router.back() : router.push({ path
       </n-tab-pane>
 
       <n-tab-pane name="json" tab="JSON">
-        <n-input v-model:value="jsonText" type="textarea" :autosize="{ minRows: 16, maxRows: 40 }"
+        <n-input v-model:value="jsonText" type="textarea" :autosize="{ minRows: 16, maxRows: 40 }" :readonly="executableReadOnly"
           style="font-family: monospace" data-testid="artifact-json" />
       </n-tab-pane>
     </n-tabs>

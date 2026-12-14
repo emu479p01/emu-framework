@@ -10,6 +10,7 @@ import { useMeta } from '../stores/meta';
 interface Grant { appName: string; canOpen: boolean; canCustomize: boolean }
 interface UserRow { id: number; username: string; displayName?: string; enabled: boolean; roles: string[]; appAccess: Grant[] }
 interface Catalog { roles: { name: string; label: string; legacy?: boolean }[]; apps: { name: string; label: string }[] }
+interface Revocation { id: number; userId: number; username: string; appName: string; revokedAt: string }
 interface TokenRow { id: number; name: string; enabled: boolean; views: string[]; expiresAt?: string; lastUsedAt?: string; revokedAt?: string }
 interface AiTokenRow { id: number; name: string; apps: string[]; scopes: string[]; expiresAt?: string; lastUsedAt?: string; revokedAt?: string }
 
@@ -17,6 +18,7 @@ const meta = useMeta();
 const message = useMessage();
 const dialog = useDialog();
 const users = ref<UserRow[]>([]);
+const revocations = ref<Revocation[]>([]);
 const catalog = ref<Catalog>({ roles: [], apps: [] });
 const tokens = ref<TokenRow[]>([]);
 const aiTokens = ref<AiTokenRow[]>([]);
@@ -36,15 +38,27 @@ const roleOptions = computed(() => catalog.value.roles.map((role) => ({ label: `
 const viewOptions = computed(() => (meta.meta?.views ?? []).map((view) => ({ label: view.label ?? view.name, value: view.name })));
 
 async function load() {
-  const [catalogResult, userResult, tokenResult, aiTokenResult] = await Promise.all([
+  const [catalogResult, userResult, revocationResult, tokenResult, aiTokenResult] = await Promise.all([
     api.get<Catalog>('/api/system/security/catalog'),
     api.get<{ data: UserRow[] }>('/api/system/security/users'),
+    api.get<{ data: Revocation[] }>('/api/system/security/access-revocations'),
     api.get<{ data: TokenRow[] }>('/api/system/view-tokens'),
     api.get<{ data: AiTokenRow[] }>('/api/system/ai-tokens'),
   ]);
-  catalog.value = catalogResult; users.value = userResult.data; tokens.value = tokenResult.data; aiTokens.value = aiTokenResult.data;
+  catalog.value = catalogResult; users.value = userResult.data; revocations.value = revocationResult.data;
+  tokens.value = tokenResult.data; aiTokens.value = aiTokenResult.data;
 }
 onMounted(load);
+/** Current state of a removed grant: regranted by an administrator, still removed, or the user is gone. */
+function revocationStatus(row: Revocation): string {
+  const user = users.value.find((entry) => entry.id === row.userId);
+  if (!user) return 'User deleted';
+  return user.appAccess.some((grant) => grant.appName === row.appName && grant.canCustomize) ? 'Customize regranted' : 'Customize removed';
+}
+function editRevocation(row: Revocation) {
+  const user = users.value.find((entry) => entry.id === row.userId);
+  if (user) editUser(user);
+}
 function allGrants(existing: Grant[] = []): Grant[] {
   return catalog.value.apps.map((app) => existing.find((grant) => grant.appName === app.name) ?? { appName: app.name, canOpen: false, canCustomize: false });
 }
@@ -108,6 +122,12 @@ async function revokeAiToken(token: AiTokenRow) { try { await api.post(`/api/sys
     <n-tabs type="line">
       <n-tab-pane name="users" tab="Users">
         <n-space justify="end" style="margin-bottom:12px"><n-button type="primary" @click="createUser">New user</n-button></n-space>
+        <n-alert v-if="revocations.length" type="warning" title="Customize removed during upgrade" style="margin-bottom:14px">
+          These non-admin grants of Customize came from an earlier automatic migration, not from an administrator, so they were removed. Regrant Customize with Edit only where it is still needed.
+          <div class="table-scroll" style="margin-top:10px"><n-table size="small"><thead><tr><th>User</th><th>App</th><th>Removed</th><th>Status</th><th></th></tr></thead><tbody>
+            <tr v-for="row in revocations" :key="row.id"><td>{{ row.username }}</td><td>{{ row.appName }}</td><td>{{ row.revokedAt }}</td><td>{{ revocationStatus(row) }}</td><td><n-button size="small" @click="editRevocation(row)">Edit access</n-button></td></tr>
+          </tbody></n-table></div>
+        </n-alert>
         <n-card><div class="table-scroll"><n-table striped><thead><tr><th>User</th><th>Enabled</th><th>Roles</th><th>App Access</th><th></th></tr></thead><tbody>
           <tr v-for="user in users" :key="user.id"><td><strong>{{ user.username }}</strong><br><span class="muted">{{ user.displayName }}</span></td><td><n-tag :type="user.enabled ? 'success' : 'default'">{{ user.enabled ? 'Enabled' : 'Disabled' }}</n-tag></td><td><n-space><n-tag v-for="role in user.roles" :key="role" size="small">{{ role }}</n-tag><span v-if="!user.roles.length" class="muted">No role</span></n-space></td><td><div v-for="grant in user.appAccess" :key="grant.appName"><strong>{{ grant.appName }}</strong>: {{ grant.canOpen ? 'Open' : '' }}{{ grant.canOpen && grant.canCustomize ? ' + ' : '' }}{{ grant.canCustomize ? 'Customize' : '' }}</div><span v-if="!user.appAccess.length" class="muted">No App Access</span></td><td><n-space><n-button size="small" @click="editUser(user)">Edit</n-button><n-button size="small" @click="openReset(user)">Reset password</n-button><n-button size="small" type="error" quaternary @click="confirmDelete(user)">Delete</n-button></n-space></td></tr>
         </tbody></n-table></div></n-card>
