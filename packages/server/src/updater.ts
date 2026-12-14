@@ -1,8 +1,9 @@
 import http from 'node:http';
-import { copyFile, cp, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
-import { interruptedRestoreAction, isStableVersion, mergeContainerEnvironment, updateChangedState, type UpdaterPhase } from './updaterState.js';
+import { timingSafeEqual } from 'node:crypto';
+import { compareVersions, interruptedRestoreAction, isRestoreStagePath, isStableVersion, isValidJobId, isValidJobState, mergeContainerEnvironment, updateChangedState, type UpdaterPhase } from './updaterState.js';
 
 type JobStatus = 'pending' | 'running' | 'restarting' | 'succeeded' | 'failed';
 type RollbackStatus = 'not_required' | 'running' | 'succeeded' | 'failed';
@@ -43,6 +44,8 @@ const statePath = process.env.EMU_UPDATE_STATE_PATH ?? join(dataRoot, 'update-st
 const restoreStatePath = process.env.EMU_RESTORE_STATE_PATH ?? join(dataRoot, 'restore-status.json');
 const pullPolicy = process.env.EMU_UPDATER_PULL_POLICY === 'never' ? 'never' : 'always';
 const localImage = process.env.EMU_UPDATER_LOCAL_IMAGE;
+const restoreStageRoot = resolve(process.env.EMU_RESTORE_STAGE_DIR ?? join(dataRoot, 'backups', 'restore-jobs'));
+const dockerProxyHost = process.env.EMU_DOCKER_PROXY_HOST ?? 'docker-socket-proxy';
 
 if (!token || token.length < 24) throw new Error('EMU_UPDATER_TOKEN must contain at least 24 characters');
 
@@ -53,6 +56,20 @@ function errorText(error: unknown): string {
 function insideDataRoot(path: string): boolean {
   const rel = relative(dataRoot, resolve(path));
   return rel !== '' && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\');
+}
+
+async function assertNoLinksOrSpecialFiles(path: string): Promise<void> {
+  const info = await lstat(path);
+  if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) throw new Error(`Unsupported symbolic link or special file: ${path}`);
+  if (info.isDirectory()) for (const name of await readdir(path)) await assertNoLinksOrSpecialFiles(join(path, name));
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try { await lstat(path); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
 }
 
 function rootFor(entry: SnapshotManifest['entries'][number]): string {
@@ -93,7 +110,7 @@ async function assertMountContinuity(appInfo: ContainerInfo): Promise<void> {
 function docker<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
   return new Promise((resolvePromise, reject) => {
     const request = http.request({
-      socketPath: '/var/run/docker.sock', method, path,
+      hostname: dockerProxyHost, port: 2375, method, path,
       headers: body ? { 'Content-Type': 'application/json' } : undefined,
     }, (response) => {
       const chunks: Buffer[] = [];
@@ -114,7 +131,11 @@ function docker<T = unknown>(method: string, path: string, body?: unknown): Prom
 }
 
 async function readState(path: string): Promise<JobState | null> {
-  try { return JSON.parse(await readFile(path, 'utf8')) as JobState; }
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path, 'utf8'));
+    if (!isValidJobState(parsed)) throw new Error('Updater state file has an invalid schema');
+    return parsed as JobState;
+  }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
@@ -171,12 +192,13 @@ async function snapshot(recoveryPath: string, entries: SnapshotManifest['entries
   const manifest: SnapshotManifest = { entries: [] };
   for (const requested of entries) {
     const source = requested.root && requested.root !== 'data' ? rootFor(requested) : join(dataRoot, requested.name);
-    const existed = existsSync(source);
+    const existed = await pathExists(source);
+    if (existed) await assertNoLinksOrSpecialFiles(source);
     manifest.entries.push({ ...requested, existed });
     if (!existed) continue;
     const target = join(recoveryPath, requested.root && requested.root !== 'data' ? requested.root : requested.name);
     await mkdir(dirname(target), { recursive: true });
-    if (requested.kind === 'directory') await cp(source, target, { recursive: true });
+    if (requested.kind === 'directory') await cp(source, target, { recursive: true, dereference: false, verbatimSymlinks: true });
     else await copyFile(source, target);
   }
   await writeFile(join(recoveryPath, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
@@ -227,6 +249,7 @@ async function replaceRestoreComponents(request: RestoreRequest): Promise<void> 
   for (const component of request.components) {
     const name = component === 'data' ? 'data.db' : component === 'designer' ? 'designer.db' : component;
     const source = join(request.stagePath, name);
+    if (existsSync(source)) await assertNoLinksOrSpecialFiles(source);
     const external = component === 'files' || component === 'archive';
     const target = component === 'files' ? filesRoot : component === 'archive' ? archiveRoot : join(dataRoot, name);
     if (external) await clearDirectory(target); else await rm(target, { recursive: true, force: true });
@@ -235,8 +258,8 @@ async function replaceRestoreComponents(request: RestoreRequest): Promise<void> 
       await rm(`${target}-shm`, { force: true });
       await copyFile(source, target);
     } else if (existsSync(source)) {
-      if (external) for (const child of await readdir(source)) await cp(join(source, child), join(target, child), { recursive: true });
-      else await cp(source, target, { recursive: true });
+      if (external) for (const child of await readdir(source)) await cp(join(source, child), join(target, child), { recursive: true, dereference: false, verbatimSymlinks: true });
+      else await cp(source, target, { recursive: true, dereference: false, verbatimSymlinks: true });
     } else {
       await mkdir(target, { recursive: true });
     }
@@ -266,6 +289,7 @@ async function rollbackUpdate(jobId: string, oldName: string, recoveryPath: stri
 
 async function update(request: UpdateRequest): Promise<void> {
   if (!isStableVersion(request.version)) throw new Error('Invalid stable version; expected X.Y.Z');
+  if (!isValidJobId(request.jobId)) throw new Error('Invalid job id');
   const image = pullPolicy === 'never' && localImage ? localImage : `${imageRepository}:${request.version}`;
   const oldName = `${appContainer}-rollback-${request.jobId.slice(0, 8)}`;
   const recoveryPath = join(dataRoot, `update-recovery-${request.jobId}`);
@@ -281,8 +305,16 @@ async function update(request: UpdateRequest): Promise<void> {
       }
     }
     const candidateImage = await docker<ImageInfo>('GET', `/images/${encodeURIComponent(image)}/json`);
+    const targetVersion = candidateImage.Config.Labels?.['org.opencontainers.image.version'];
+    if (targetVersion !== request.version) throw new Error('Candidate image version label does not match the requested version');
     const old = await containerInfo(appContainer);
     if (!old) throw new Error(`Application container '${appContainer}' was not found`);
+    const currentVersion = old.Config.Labels?.['org.opencontainers.image.version'];
+    if (typeof currentVersion !== 'string' || !isStableVersion(currentVersion)) {
+      if (process.env.EMU_UPDATER_ALLOW_DOWNGRADE !== '1') throw new Error('Current application version is unknown; update blocked');
+    } else if (compareVersions(request.version, currentVersion) <= 0 && process.env.EMU_UPDATER_ALLOW_DOWNGRADE !== '1') {
+      throw new Error('Downgrades and same-version updates are disabled');
+    }
     await assertMountContinuity(old);
     const previousImage = old.Config.Image ? await docker<ImageInfo>('GET', `/images/${encodeURIComponent(old.Config.Image)}/json`) : null;
 
@@ -342,7 +374,9 @@ async function rollbackRestore(request: RestoreRequest, recoveryPath: string, ca
 
 async function restore(request: RestoreRequest): Promise<void> {
   if (!Array.isArray(request.components) || request.components.some((item) => !['data', 'designer', 'fonts', 'files', 'archive'].includes(item))) throw new Error('Invalid restore components');
-  if (!insideDataRoot(request.stagePath) || request.stagePath.includes('..')) throw new Error('Invalid restore stage path');
+  if (!isRestoreStagePath(request.stagePath, restoreStageRoot, request.jobId)) throw new Error('Invalid restore stage path');
+  try { await assertNoLinksOrSpecialFiles(request.stagePath); }
+  catch (error) { throw new Error(`Invalid restore staging content: ${errorText(error)}`); }
   const recoveryPath = join(dataRoot, `restore-recovery-${request.jobId}`);
   let stopped = false;
   await patchState(restoreStatePath, request.jobId, { status: 'running', phase: 'stopping', rollbackStatus: 'not_required', recoveryRequired: false, recoveryPath });
@@ -372,7 +406,7 @@ async function restore(request: RestoreRequest): Promise<void> {
 
 async function recoverUpdate(state: JobState): Promise<void> {
   const oldName = `${appContainer}-rollback-${state.id.slice(0, 8)}`;
-  const recoveryPath = typeof state.recoveryPath === 'string' ? state.recoveryPath : join(dataRoot, `update-recovery-${state.id}`);
+  const recoveryPath = join(dataRoot, `update-recovery-${state.id}`);
   const hasSnapshot = existsSync(join(recoveryPath, 'manifest.json'));
   const old = await containerInfo(oldName);
   if (!updateChangedState(state.phase, hasSnapshot, Boolean(old))) {
@@ -388,10 +422,10 @@ async function recoverUpdate(state: JobState): Promise<void> {
 }
 
 async function recoverRestore(state: JobState): Promise<void> {
-  const recoveryPath = typeof state.recoveryPath === 'string' ? state.recoveryPath : join(dataRoot, `restore-recovery-${state.id}`);
+  const recoveryPath = join(dataRoot, `restore-recovery-${state.id}`);
   const request: RestoreRequest = {
     jobId: state.id,
-    stagePath: typeof state.stagePath === 'string' ? state.stagePath : join(dataRoot, 'restore-jobs', state.id),
+    stagePath: join(restoreStageRoot, state.id),
     components: Array.isArray(state.components) ? state.components.filter((item): item is RestoreRequest['components'][number] => ['data', 'designer', 'fonts', 'files', 'archive'].includes(String(item))) : [],
   };
   const action = interruptedRestoreAction(state.phase, existsSync(join(recoveryPath, 'manifest.json')));
@@ -443,7 +477,9 @@ http.createServer(async (request, response) => {
     return;
   }
   if (request.method !== 'POST' || !['/update', '/restore'].includes(request.url ?? '')) { response.writeHead(404).end(); return; }
-  if (request.headers.authorization !== `Bearer ${token}`) { response.writeHead(401).end(); return; }
+  const suppliedToken = Buffer.from(request.headers.authorization ?? '');
+  const expectedToken = Buffer.from(`Bearer ${token}`);
+  if (suppliedToken.length !== expectedToken.length || !timingSafeEqual(suppliedToken, expectedToken)) { response.writeHead(401).end(); return; }
   if (busy) { response.writeHead(409).end(); return; }
 
   const chunks: Buffer[] = [];

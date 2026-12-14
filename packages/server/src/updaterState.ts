@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+
 export type UpdaterPhase =
   | 'preparing' | 'stopping' | 'snapshotting' | 'switching' | 'restoring'
   | 'verifying' | 'completed' | 'rolling_back' | 'rolled_back' | 'recovery_required';
@@ -6,6 +8,42 @@ export type InterruptedRestoreAction = 'resume_original' | 'rollback' | 'recover
 
 export function isStableVersion(version: string): boolean {
   return /^[0-9]+\.[0-9]+\.[0-9]+$/.test(version);
+}
+
+export function compareVersions(left: string, right: string): number {
+  if (!isStableVersion(left) || !isStableVersion(right)) throw new Error('Unknown current or target version');
+  const a = left.split('.').map(Number);
+  const b = right.split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) if (a[i] !== b[i]) return a[i]! - b[i]!;
+  return 0;
+}
+
+export function isValidJobId(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+export function isValidJobState(value: unknown): value is { id: string; status: string; phase?: string } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const state = value as Record<string, unknown>;
+  const statuses = ['pending', 'running', 'restarting', 'succeeded', 'failed'];
+  const phases = ['preparing', 'stopping', 'snapshotting', 'switching', 'restoring', 'verifying', 'completed', 'rolling_back', 'rolled_back', 'recovery_required'];
+  if (typeof state.id !== 'string' || !isValidJobId(state.id) || !statuses.includes(String(state.status))) return false;
+  if (state.phase !== undefined && !phases.includes(String(state.phase))) return false;
+  if (state.rollbackStatus !== undefined && !['not_required', 'running', 'succeeded', 'failed'].includes(String(state.rollbackStatus))) return false;
+  if (state.recoveryRequired !== undefined && typeof state.recoveryRequired !== 'boolean') return false;
+  for (const key of ['recoveryPath', 'stagePath', 'requestedAt', 'updatedAt', 'error', 'targetVersion', 'backupPath']) {
+    if (state[key] !== undefined && typeof state[key] !== 'string') return false;
+  }
+  if (state.components !== undefined) {
+    const validComponents = ['data', 'designer', 'fonts', 'files', 'archive'];
+    if (!Array.isArray(state.components) || state.components.some((item) => !validComponents.includes(String(item)))) return false;
+  }
+  if (state.testMode !== undefined && typeof state.testMode !== 'boolean') return false;
+  return true;
+}
+
+export function isRestoreStagePath(stagePath: string, configuredJobRoot: string, jobId: string): boolean {
+  return resolve(stagePath) === resolve(configuredJobRoot, jobId) && isValidJobId(jobId);
 }
 
 export function updateChangedState(
