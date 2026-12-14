@@ -11,6 +11,7 @@ services:
       EMU_DESIGNER_DB_PATH: /data/designer.db
       EMU_FILE_STORAGE_PATH: /files
       EMU_ARCHIVE_STORAGE_PATH: /archive
+      EMU_RESTORE_STAGE_DIR: ${EMU_RESTORE_STAGE_DIR:-${EMU_BACKUP_DIR:-/data/backups}/restore-jobs}
       EMU_SECURE_COOKIES: ${EMU_SECURE_COOKIES:-}
       EMU_DEPLOYMENT_MODE: docker
       EMU_UPDATER_URL: http://updater:3400
@@ -28,6 +29,8 @@ services:
       - updater
 
   updater:
+    depends_on:
+      - docker-socket-proxy
     image: ghcr.io/emu479p01/emu-framework-updater:${EMU_VERSION:-1.4.3}
     container_name: emuframework-updater
     environment:
@@ -37,13 +40,27 @@ services:
       EMU_UPDATE_STATE_PATH: /data/update-status.json
       EMU_FILE_STORAGE_PATH: /files
       EMU_ARCHIVE_STORAGE_PATH: /archive
+      EMU_RESTORE_STAGE_DIR: ${EMU_RESTORE_STAGE_DIR:-${EMU_BACKUP_DIR:-/data/backups}/restore-jobs}
+      EMU_DOCKER_PROXY_HOST: docker-socket-proxy
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
       - emu-data:/data
       - emu-files:/files
       - emu-archive:/archive
     networks:
       - emu-network
+      - docker-control
+    restart: unless-stopped
+
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy@sha256:9e4b9e7517a6b660f2cc903a19b257b1852d5b3344794e3ea334ff00ae677ac2
+    environment:
+      CONTAINERS: "1"
+      IMAGES: "1"
+      POST: "1"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-control
     restart: unless-stopped
 
 volumes:
@@ -58,3 +75,7 @@ networks:
   emu-network:
     name: ${EMU_NETWORK_NAME:-emuframework-network}
     driver: bridge
+  docker-control:
+    name: ${EMU_DOCKER_CONTROL_NETWORK_NAME:-emuframework-docker-control}
+    driver: bridge
+    internal: true
