@@ -1,6 +1,6 @@
 {
   "name": "@emu/server",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "type": "module",
   "main": "./src/index.ts",
   "exports": {
@@ -17,6 +17,7 @@
     "@emu/core": "link:../core",
     "@fastify/cookie": "^11.1.5",
     "@fastify/multipart": "^10.1.9",
+    "@fastify/rate-limit": "^11.3.0",
     "@fastify/static": "^11.0.0",
     "better-sqlite3": "^12.11.1",
     "csv-parse": "^7.0.3",

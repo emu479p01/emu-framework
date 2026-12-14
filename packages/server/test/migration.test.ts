@@ -6,6 +6,7 @@ import type { Kernel } from '@emu/core';
 import { buildServer } from '../src/server.js';
 import { hashPassword } from '../src/auth.js';
 import { applyErpSample } from './fixtures/erpSample.js';
+import { completeTestSetup, TEST_ADMIN_PASSWORD, TEST_SETUP_CODE } from './setupHelper.js';
 
 const kernelOf = (app: unknown): Kernel => (app as { kernel: Kernel }).kernel;
 
@@ -78,7 +79,7 @@ describe('manifest models boot migration', () => {
     await second.close();
   });
 
-  it('migrates FW_FrameworkUser to existing-App Customize once without granting Open or future Apps', async () => {
+  it('v0.1.1.0 no longer grants Customize, Open, or grants for future Apps to FW_FrameworkUser', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'emu-security-migration-'));
     const dbPath = join(dir, 'data.sqlite');
     const designerDbPath = join(dir, 'designer.sqlite');
@@ -95,7 +96,7 @@ describe('manifest models boot migration', () => {
     const secondKernel = kernelOf(second);
     const migrated = secondKernel.db.prepare(`SELECT canOpen,canCustomize FROM "FW_AppAccess" WHERE userId=? AND appName='erp'`).get(user.id) as { canOpen: number; canCustomize: number };
     expect(Boolean(migrated.canOpen)).toBe(false);
-    expect(Boolean(migrated.canCustomize)).toBe(true);
+    expect(Boolean(migrated.canCustomize)).toBe(false);
     expect((secondKernel.db.prepare(`SELECT COUNT(*) AS count FROM "FW_AppAccess" WHERE userId=? AND appName='erp'`).get(user.id) as { count: number }).count).toBe(1);
     const stored = secondKernel.designerContext().select('FW_WebArtifact').toArray().map((row) => JSON.parse(String(row.f.json)));
     const future = { kind: 'app', name: 'future', label: 'Future', models: [] };
@@ -107,5 +108,65 @@ describe('manifest models boot migration', () => {
     const futureGrant = kernelOf(third).db.prepare(`SELECT 1 FROM "FW_AppAccess" WHERE userId=? AND appName='future'`).get(user.id);
     expect(futureGrant).toBeUndefined();
     await third.close();
+  });
+});
+
+describe('v1.4.4 revokes Customize granted by the v0.1.1.0 migration', () => {
+  it('revokes only untouched non-admin migration grants, audits them, keeps Open, and allows regrant', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'emu-v144-migration-'));
+    const dbPath = join(dir, 'data.sqlite'); const designerDbPath = join(dir, 'designer.sqlite');
+    const first = buildServer({ dbPath, designerDbPath, setupCode: TEST_SETUP_CODE }); await first.ready();
+    await completeTestSetup(first);
+    const firstKernel = kernelOf(first); applyErpSample(firstKernel);
+    const insertUser = (username: string, roles: string[]): number => {
+      const result = firstKernel.db.prepare(`INSERT INTO "FW_User" (createdAt,createdBy,modifiedAt,modifiedBy,username,displayName,passwordHash,password,enabled) VALUES (CURRENT_TIMESTAMP,'test',CURRENT_TIMESTAMP,'test',?,?,?,NULL,1)`)
+        .run(username, username, hashPassword('Legacy-password-123'));
+      const id = Number(result.lastInsertRowid);
+      for (const role of roles) firstKernel.db.prepare(`INSERT INTO "FW_UserRole" (createdAt,createdBy,modifiedAt,modifiedBy,userId,username,role) VALUES (CURRENT_TIMESTAMP,'test',CURRENT_TIMESTAMP,'test',?,?,?)`).run(id, username, role);
+      return id;
+    };
+    const grant = (userId: number, canOpen: number, canCustomize: number, modifiedBy: string) => firstKernel.db
+      .prepare(`INSERT INTO "FW_AppAccess" (createdAt,createdBy,modifiedAt,modifiedBy,userId,appName,canOpen,canCustomize) VALUES (CURRENT_TIMESTAMP,?,CURRENT_TIMESTAMP,?,?,'erp',?,?)`)
+      .run(modifiedBy, modifiedBy, userId, canOpen, canCustomize);
+    const legacyFw = insertUser('legacy-fw', ['FW_FrameworkUser']); grant(legacyFw, 1, 1, 'migration');
+    const legacyPlain = insertUser('legacy-plain', []); grant(legacyPlain, 0, 1, 'migration');
+    const editedFw = insertUser('edited-fw', ['FW_FrameworkUser']); grant(editedFw, 0, 1, 'admin');
+    const legacyAdmin = insertUser('legacy-admin', ['FW_SystemAdminRole']); grant(legacyAdmin, 0, 1, 'migration');
+    firstKernel.db.prepare(`DELETE FROM "FW_Migration" WHERE migration='v1.4.4-revoke-migrated-customize'`).run();
+    await first.close();
+
+    const second = buildServer({ dbPath, designerDbPath }); await second.ready();
+    const kernel = kernelOf(second);
+    const customizeOf = (userId: number) => (kernel.db.prepare(`SELECT canOpen,canCustomize FROM "FW_AppAccess" WHERE userId=? AND appName='erp'`).get(userId) as { canOpen: number; canCustomize: number });
+    expect(customizeOf(legacyFw)).toEqual({ canOpen: 1, canCustomize: 0 });
+    expect(customizeOf(legacyPlain)).toEqual({ canOpen: 0, canCustomize: 0 });
+    expect(customizeOf(editedFw)).toEqual({ canOpen: 0, canCustomize: 1 });
+    expect(customizeOf(legacyAdmin)).toEqual({ canOpen: 0, canCustomize: 1 });
+    const audit = kernel.db.prepare(`SELECT username, appName FROM "FW_AccessRevocationAudit" WHERE migration='v1.4.4-revoke-migrated-customize' ORDER BY username`).all();
+    expect(audit).toEqual([{ username: 'legacy-fw', appName: 'erp' }, { username: 'legacy-plain', appName: 'erp' }]);
+
+    const login = await second.inject({ method: 'POST', url: '/api/login', payload: { username: 'admin', password: TEST_ADMIN_PASSWORD } });
+    expect(login.statusCode).toBe(200);
+    const admin = { cookie: String(login.headers['set-cookie']).split(';')[0]! };
+    const list = await second.inject({ method: 'GET', url: '/api/system/security/access-revocations', headers: admin });
+    expect(list.statusCode).toBe(200);
+    expect(list.json().data.map((row: { username: string }) => row.username)).toEqual(['legacy-fw', 'legacy-plain']);
+    const denied = await second.inject({ method: 'GET', url: '/api/system/security/access-revocations', headers: { cookie: 'nf_session=none' } });
+    expect(denied.statusCode).toBe(401);
+
+    const regrant = await second.inject({ method: 'PATCH', url: `/api/system/security/users/${legacyFw}`, headers: admin, payload: { appAccess: [{ appName: 'erp', canOpen: true, canCustomize: true }] } });
+    expect(regrant.statusCode, regrant.body).toBe(200);
+    expect(customizeOf(legacyFw)).toEqual({ canOpen: 1, canCustomize: 1 });
+    await second.close();
+
+    // Re-running the step (marker removed) must not revoke the admin-regranted grant or duplicate audit rows.
+    const third = buildServer({ dbPath, designerDbPath }); await third.ready();
+    kernelOf(third).db.prepare(`DELETE FROM "FW_Migration" WHERE migration='v1.4.4-revoke-migrated-customize'`).run();
+    await third.close();
+    const fourth = buildServer({ dbPath, designerDbPath }); await fourth.ready();
+    const fourthKernel = kernelOf(fourth);
+    expect((fourthKernel.db.prepare(`SELECT canCustomize FROM "FW_AppAccess" WHERE userId=? AND appName='erp'`).get(legacyFw) as { canCustomize: number }).canCustomize).toBe(1);
+    expect((fourthKernel.db.prepare(`SELECT COUNT(*) AS count FROM "FW_AccessRevocationAudit"`).get() as { count: number }).count).toBe(2);
+    await fourth.close();
   });
 });

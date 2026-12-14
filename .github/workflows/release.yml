@@ -44,9 +44,9 @@ jobs:
         shell: bash
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          docker buildx build --load --tag "ghcr.io/emu479p01/emu-framework:$VERSION" .
-          docker buildx build --load --file Dockerfile.updater --tag "ghcr.io/emu479p01/emu-framework-updater:$VERSION" .
-          node scripts/verify-container-images.mjs "ghcr.io/emu479p01/emu-framework:$VERSION" "ghcr.io/emu479p01/emu-framework-updater:$VERSION"
+          docker buildx build --load --build-arg EMU_VERSION="$VERSION" --tag "ghcr.io/emu479p01/emu-framework:$VERSION" .
+          docker buildx build --load --build-arg EMU_VERSION="$VERSION" --file Dockerfile.updater --tag "ghcr.io/emu479p01/emu-framework-updater:$VERSION" .
+          node scripts/verify-container-images.mjs "ghcr.io/emu479p01/emu-framework:$VERSION" "ghcr.io/emu479p01/emu-framework-updater:$VERSION" "$VERSION"
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -61,8 +61,8 @@ jobs:
           docker image inspect "$APP" | jq -S '.[0] | {Architecture, Os, Config, RootFS}' > "$RUNNER_TEMP/tested-app-config.json"
           docker image inspect "$UPDATER" | jq -S '.[0] | {Architecture, Os, Config, RootFS}' > "$RUNNER_TEMP/tested-updater-config.json"
           # Re-export the cached build graph directly; avoid the daemon push path.
-          docker buildx build --push --tag "$APP" --metadata-file "$RUNNER_TEMP/app-image.json" .
-          docker buildx build --push --file Dockerfile.updater --tag "$UPDATER" --metadata-file "$RUNNER_TEMP/updater-image.json" .
+          docker buildx build --push --build-arg EMU_VERSION="$VERSION" --tag "$APP" --metadata-file "$RUNNER_TEMP/app-image.json" .
+          docker buildx build --push --build-arg EMU_VERSION="$VERSION" --file Dockerfile.updater --tag "$UPDATER" --metadata-file "$RUNNER_TEMP/updater-image.json" .
           # Pull exported digests and compare runtime configuration and filesystem layers.
           APP_DIGEST=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/app-image.json")
           UPDATER_DIGEST=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/updater-image.json")

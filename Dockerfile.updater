@@ -1,3 +1,4 @@
+ARG EMU_VERSION=unknown
 FROM node:24.22.3-slim AS build
 WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@11.25.0 --activate
@@ -6,6 +7,8 @@ RUN pnpm install --frozen-lockfile && pnpm --filter @emu/server build
 
 FROM node:24.22.3-slim
 WORKDIR /updater
+ARG EMU_VERSION
+LABEL org.opencontainers.image.version=$EMU_VERSION
 COPY --from=build /app/packages/server/dist/updater.js ./updater.js
 COPY --from=build /app/packages/server/dist/updaterState.js ./updaterState.js
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD node -e "fetch('http://127.0.0.1:3400/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"

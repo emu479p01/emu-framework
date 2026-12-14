@@ -584,7 +584,11 @@ export class Kernel {
     }
   }
 
-  /** Run accepted `script` artifacts via new Function() sandbox. */
+  /**
+   * Run accepted `script` artifacts via new Function(). This is NOT a sandbox: the code
+   * runs with the server process's full privileges (as do `function` artifacts below).
+   * The server therefore lets only FW_SystemAdminRole add, change or delete them.
+   */
   private executeWebScripts(
     scripts: (AnyMeta & { name: string; code?: string })[],
     errors: WebArtifactError[],
