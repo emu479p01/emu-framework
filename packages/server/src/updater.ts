@@ -198,15 +198,17 @@ async function snapshot(recoveryPath: string, entries: SnapshotManifest['entries
   await writeFile(join(recoveryPath, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
 }
 
-async function restoreSnapshot(recoveryPath: string): Promise<void> {
+async function restoreSnapshot(recoveryPath: string, expected: SnapshotManifest['entries']): Promise<void> {
   if (!insideDataRoot(recoveryPath)) throw new Error('Recovery path must stay inside the persistent data root');
   await validateRestoreStage(recoveryPath);
   const manifest = JSON.parse(await readFile(join(recoveryPath, 'manifest.json'), 'utf8')) as SnapshotManifest;
   // Check the entire snapshot before removing any live data.
   const seen = new Set<string>();
-  if (!Array.isArray(manifest.entries) || !manifest.entries.length) throw new Error('Empty recovery manifest');
+  if (!Array.isArray(manifest.entries) || !manifest.entries.length || manifest.entries.length !== expected.length) {
+    throw new Error('Recovery manifest does not match the requested components');
+  }
   for (const entry of manifest.entries) {
-    const allowed = updateEntries.find(item => item.name === entry.name && item.kind === entry.kind && item.root === entry.root);
+    const allowed = expected.find(item => item.name === entry.name && item.kind === entry.kind && item.root === entry.root);
     if (!allowed || seen.has(entry.name) || typeof entry.existed !== 'boolean') throw new Error('Invalid recovery entry');
     seen.add(entry.name);
     if (entry.existed) {
@@ -278,7 +280,7 @@ async function rollbackUpdate(jobId: string, oldName: string, recoveryPath: stri
     const current = await containerInfo(appContainer);
     if (old && current) await docker('DELETE', `/containers/${encodeURIComponent(appContainer)}?force=true`);
     else if (!old && current?.State?.Running) await stopApp();
-    if (existsSync(join(recoveryPath, 'manifest.json'))) await restoreSnapshot(recoveryPath);
+    if (existsSync(join(recoveryPath, 'manifest.json'))) await restoreSnapshot(recoveryPath, updateEntries);
     if (old) await docker('POST', `/containers/${encodeURIComponent(oldName)}/rename?name=${encodeURIComponent(appContainer)}`);
     await startContainer(appContainer);
     await waitHealthy(appContainer);
@@ -363,7 +365,7 @@ async function rollbackRestore(request: RestoreRequest, recoveryPath: string, ca
   await patchState(restoreStatePath, request.jobId, { status: 'running', phase: 'rolling_back', rollbackStatus: 'running', error: errorText(cause) });
   try {
     await stopApp();
-    await restoreSnapshot(recoveryPath);
+    await restoreSnapshot(recoveryPath, restoreEntries(request.components));
     await startContainer(appContainer);
     await waitHealthy(appContainer);
     await patchState(restoreStatePath, request.jobId, { status: 'failed', phase: 'rolled_back', rollbackStatus: 'succeeded', recoveryRequired: false, error: errorText(cause) });
@@ -509,7 +511,9 @@ http.createServer(async (request, response) => {
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
     if (typeof body.jobId !== 'string' || !isValidJobId(body.jobId)) throw new Error('Invalid job request');
     if (request.url === '/update') {
-      if (typeof body.version !== 'string' || !isStableVersion(body.version) || Object.keys(body).some((key) => !['jobId', 'version', 'backupPath'].includes(key))) throw new Error('Invalid update request');
+      if (typeof body.version !== 'string' || !isStableVersion(body.version)
+        || (body.backupPath !== undefined && typeof body.backupPath !== 'string')
+        || Object.keys(body).some((key) => !['jobId', 'version', 'backupPath'].includes(key))) throw new Error('Invalid update request');
       const job: UpdateRequest = { jobId: body.jobId, version: body.version, backupPath: typeof body.backupPath === 'string' ? body.backupPath : undefined };
       if (localImage && !(await readState(statePath))) {
         await writeState(statePath, {
