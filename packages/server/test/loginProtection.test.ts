@@ -113,6 +113,13 @@ describe('sign-in rate limit and lock', () => {
     expect(kernelOf(second.app).db.prepare('SELECT 1 FROM "FW_LoginLock" WHERE username=?').get('admin')).toBeUndefined();
   });
 
+  it('keeps sign-in counters separate for case-distinct names', async () => {
+    const { app } = await boot(); open = app;
+    await completeTestSetup(app);
+    for (let index = 0; index < 5; index++) await signIn(app, 'Admin', 'Wrong-password-123', '198.51.100.72');
+    expect((await signIn(app, 'admin', TEST_ADMIN_PASSWORD, '198.51.100.73')).statusCode).toBe(200);
+  });
+
   it('resets the failure count on a successful sign-in and after a quiet 15-minute window', async () => {
     const { app } = await boot(); open = app;
     await completeTestSetup(app);

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { DataContext } from '@emu/core';
 
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
@@ -65,9 +65,9 @@ export interface SqliteHandle {
   prepare(sql: string): { get(...params: unknown[]): unknown; run(...params: unknown[]): unknown };
 }
 
-/** Lock key: case-insensitive, trimmed, bounded length, so variants of one name share a counter. */
+/** Match the exact username used by the case-sensitive sign-in lookup. */
 export function loginLockKey(username: string): string {
-  return username.trim().toLowerCase().slice(0, 128);
+  return username.length <= 128 ? username : `sha256:${createHash("sha256").update(username).digest("hex")}:${username.slice(0, 64)}`;
 }
 
 export function ensureLoginLockTable(db: SqliteHandle): void {

@@ -200,10 +200,21 @@ async function snapshot(recoveryPath: string, entries: SnapshotManifest['entries
 
 async function restoreSnapshot(recoveryPath: string): Promise<void> {
   if (!insideDataRoot(recoveryPath)) throw new Error('Recovery path must stay inside the persistent data root');
+  await validateRestoreStage(recoveryPath);
   const manifest = JSON.parse(await readFile(join(recoveryPath, 'manifest.json'), 'utf8')) as SnapshotManifest;
+  // Check the entire snapshot before removing any live data.
+  const seen = new Set<string>();
+  if (!Array.isArray(manifest.entries) || !manifest.entries.length) throw new Error('Empty recovery manifest');
   for (const entry of manifest.entries) {
-    if (!/^[A-Za-z0-9._-]+$/.test(entry.name)) throw new Error('Recovery manifest contains an unsafe entry');
-    if (entry.root && !['data', 'files', 'archive'].includes(entry.root)) throw new Error('Recovery manifest contains an unsafe root');
+    const allowed = updateEntries.find(item => item.name === entry.name && item.kind === entry.kind && item.root === entry.root);
+    if (!allowed || seen.has(entry.name) || typeof entry.existed !== 'boolean') throw new Error('Invalid recovery entry');
+    seen.add(entry.name);
+    if (entry.existed) {
+      const source = await lstat(join(recoveryPath, entry.name));
+      if (entry.kind === 'file' ? !source.isFile() : !source.isDirectory()) throw new Error('Invalid recovery source');
+    }
+  }
+  for (const entry of manifest.entries) {
     const externalRoot = entry.root && entry.root !== 'data';
     const target = externalRoot ? rootFor(entry) : join(dataRoot, entry.name);
     if (externalRoot) await clearDirectory(target); else await rm(target, { recursive: true, force: true });
@@ -214,8 +225,8 @@ async function restoreSnapshot(recoveryPath: string): Promise<void> {
     if (!entry.existed) continue;
     const source = join(recoveryPath, externalRoot ? entry.root! : entry.name);
     if (entry.kind === 'directory' && externalRoot) {
-      for (const child of await readdir(source)) await cp(join(source, child), join(target, child), { recursive: true });
-    } else if (entry.kind === 'directory') await cp(source, target, { recursive: true });
+      for (const child of await readdir(source)) await cp(join(source, child), join(target, child), { recursive: true, dereference: false, verbatimSymlinks: true });
+    } else if (entry.kind === 'directory') await cp(source, target, { recursive: true, dereference: false, verbatimSymlinks: true });
     else await copyFile(source, target);
   }
 }
@@ -243,7 +254,7 @@ async function replaceRestoreComponents(request: RestoreRequest): Promise<void> 
   for (const component of request.components) {
     const name = component === 'data' ? 'data.db' : component === 'designer' ? 'designer.db' : component;
     const source = join(request.stagePath, name);
-    if (existsSync(source)) await assertNoLinksOrSpecialFiles(source);
+    if (await pathExists(source)) await assertNoLinksOrSpecialFiles(source);
     const external = component === 'files' || component === 'archive';
     const target = component === 'files' ? filesRoot : component === 'archive' ? archiveRoot : join(dataRoot, name);
     if (external) await clearDirectory(target); else await rm(target, { recursive: true, force: true });
@@ -373,6 +384,7 @@ async function restore(request: RestoreRequest): Promise<void> {
   catch (error) { throw new Error(`Invalid restore staging content: ${errorText(error)}`); }
   const recoveryPath = join(dataRoot, `restore-recovery-${request.jobId}`);
   let stopped = false;
+  let replacementStarted = false;
   await patchState(restoreStatePath, request.jobId, { status: 'running', phase: 'stopping', rollbackStatus: 'not_required', recoveryRequired: false, recoveryPath });
   try {
     const current = await containerInfo(appContainer);
@@ -383,6 +395,7 @@ async function restore(request: RestoreRequest): Promise<void> {
     await validateRestoreStage(request.stagePath);
     await snapshot(recoveryPath, restoreEntries(request.components));
     await patchState(restoreStatePath, request.jobId, { phase: 'restoring' });
+    replacementStarted = true;
     await replaceRestoreComponents(request);
     await patchState(restoreStatePath, request.jobId, { status: 'restarting', phase: 'verifying' });
     await startContainer(appContainer);
@@ -395,7 +408,20 @@ async function restore(request: RestoreRequest): Promise<void> {
       await patchState(restoreStatePath, request.jobId, { status: 'failed', phase: 'completed', rollbackStatus: 'not_required', recoveryRequired: false, error: errorText(error) });
       return;
     }
-    await rollbackRestore(request, recoveryPath, error);
+    if (replacementStarted) {
+      await rollbackRestore(request, recoveryPath, error);
+      return;
+    }
+    // No component has changed yet. A partial snapshot cannot be used for rollback.
+    try {
+      await startContainer(appContainer);
+      await waitHealthy(appContainer);
+    } catch (restartError) {
+      await patchState(restoreStatePath, request.jobId, { status: 'failed', phase: 'recovery_required', recoveryRequired: true,
+        error: `${errorText(error)}; restart failed: ${errorText(restartError)}` });
+      return;
+    }
+    await patchState(restoreStatePath, request.jobId, { status: 'failed', phase: 'completed', rollbackStatus: 'not_required', recoveryRequired: false, error: errorText(error) });
   }
 }
 
@@ -481,9 +507,9 @@ http.createServer(async (request, response) => {
   for await (const chunk of request) chunks.push(Buffer.from(chunk));
   try {
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
-    if (typeof body.jobId !== 'string' || !body.jobId) throw new Error('Invalid job request');
+    if (typeof body.jobId !== 'string' || !isValidJobId(body.jobId)) throw new Error('Invalid job request');
     if (request.url === '/update') {
-      if (typeof body.version !== 'string' || Object.keys(body).some((key) => !['jobId', 'version', 'backupPath'].includes(key))) throw new Error('Invalid update request');
+      if (typeof body.version !== 'string' || !isStableVersion(body.version) || Object.keys(body).some((key) => !['jobId', 'version', 'backupPath'].includes(key))) throw new Error('Invalid update request');
       const job: UpdateRequest = { jobId: body.jobId, version: body.version, backupPath: typeof body.backupPath === 'string' ? body.backupPath : undefined };
       if (localImage && !(await readState(statePath))) {
         await writeState(statePath, {
@@ -493,7 +519,9 @@ http.createServer(async (request, response) => {
       }
       busy = true; void runBackground(() => update(job), statePath, job.jobId);
     } else {
-      if (typeof body.stagePath !== 'string' || !Array.isArray(body.components) || Object.keys(body).some((key) => !['jobId', 'stagePath', 'components'].includes(key))) throw new Error('Invalid restore request');
+      if (typeof body.stagePath !== 'string' || !isRestoreStagePath(body.stagePath, restoreStageRoot, body.jobId)
+        || !Array.isArray(body.components) || !body.components.length || body.components.some(item => !['data', 'designer', 'fonts', 'files', 'archive'].includes(item))
+        || Object.keys(body).some((key) => !['jobId', 'stagePath', 'components'].includes(key))) throw new Error('Invalid restore request');
       const job: RestoreRequest = { jobId: body.jobId, stagePath: body.stagePath, components: body.components as RestoreRequest['components'] };
       if (localImage && !(await readState(restoreStatePath))) {
         await writeState(restoreStatePath, {

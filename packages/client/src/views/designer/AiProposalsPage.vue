@@ -5,7 +5,7 @@ import { NAlert, NButton, NCard, NCode, NEmpty, NSelect, NSpace, NSpin, NTag, us
 import { useRouter } from 'vue-router';
 import { api, ApiError } from '../../api';
 
-interface ExecutableState { code: string; executionMode?: string; target?: string; layer: string }
+interface ExecutableState { model?: string; privileges?: string[]; imageInput?: object; code: string; executionMode?: string; target?: string; layer: string }
 interface ExecutableChange { op: string; kind: string; name: string; before?: ExecutableState; after?: ExecutableState }
 interface Proposal {
   id: string; tokenName: string; status: string; createdAt: string; reviewedAt?: string; reviewedBy?: string;
@@ -36,7 +36,7 @@ const codeSides = (change: ExecutableChange) => [
   { key: 'before', title: 'Current', state: change.before },
   { key: 'after', title: 'Proposed', state: change.after },
 ];
-const stateSummary = (state: ExecutableState) => [state.executionMode, state.target && `target ${state.target}`, `layer ${state.layer}`].filter(Boolean).join(' · ');
+const stateSummary = (state: ExecutableState) => [state.model, state.privileges && JSON.stringify(state.privileges), state.imageInput && JSON.stringify(state.imageInput), state.executionMode, state.target && `target ${state.target}`, `layer ${state.layer}`].filter(Boolean).join(' · ');
 function isExpanded(id: string) { return expandedIds.value.has(id); }
 function toggle(id: string) { const next = new Set(expandedIds.value); if (next.has(id)) next.delete(id); else next.add(id); expandedIds.value = next; }
 function expandVisible() { expandedIds.value = new Set([...expandedIds.value, ...visibleProposals.value.map((proposal) => proposal.id)]); }
@@ -59,7 +59,7 @@ onMounted(load);
 
 <template>
   <div class="proposal-page">
-    <n-space justify="space-between" align="center"><div><h1>AI Proposal Inbox</h1><p>AI tokens can propose metadata, but only a user with Customize access can apply it.</p></div><n-button @click="router.push('/designer?mode=advanced')">Back to Designer</n-button></n-space>
+    <n-space justify="space-between" align="center"><div><h1>AI Proposal Inbox</h1><p>Approvals require Customize access to every affected app. Changes to executable content require a framework administrator.</p></div><n-button @click="router.push('/designer?mode=advanced')">Back to Designer</n-button></n-space>
     <n-alert type="info" style="margin-bottom:16px">Every approval revalidates the workspace revision. AI tokens cannot apply proposals or read business records.</n-alert>
     <n-space class="inbox-toolbar" justify="space-between" align="center">
       <n-select v-model:value="status" :options="statusOptions" style="width:180px" />

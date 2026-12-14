@@ -40,21 +40,32 @@ function createTables(kernel: Kernel): void {
   `);
 }
 
-function affectedApps(changeSet: MetadataChangeSet, current: MetadataArtifact[]): Set<string> {
+function affectedApps(kernel: Kernel, changeSet: MetadataChangeSet, current: MetadataArtifact[], previewJson?: string): Set<string> {
   const existing = new Map(current.map((artifact) => [artifact.name, artifact]));
   const apps = new Set<string>();
+  const previous = new Map<string, string>();
+  if (previewJson) {
+    for (const item of JSON.parse(previewJson).diff ?? []) {
+      if (item.before?.app) { previous.set(item.name, item.before.app); apps.add(item.before.app); }
+      if (item.after?.app) apps.add(item.after.app);
+    }
+  }
   for (const operation of changeSet.operations ?? []) {
     const candidate = operation.op === 'upsert' ? operation.artifact : undefined;
-    const stored = existing.get(operation.op === 'upsert' ? operation.artifact.name : operation.name);
-    for (const artifact of [stored, candidate]) {
+    const stored = existing.get(operation.name);
+    // An unresolved deletion (including a stale proposal) requires administrator review.
+    const owner = kernel.registry.appForArtifact(operation.name);
+    if (owner) apps.add(owner);
+    if (!stored && !candidate && !owner && !previous.has(operation.name)) apps.add('');
+    for (const artifact of [stored, candidate && existing.get(candidate.name), candidate]) {
       if (artifact) apps.add(artifact.kind === 'app' ? artifact.name : artifact.app ?? '');
     }
   }
-  apps.delete('');
+
   return apps;
 }
 
-const inScope = (scope: 'all' | Set<string>, apps: Iterable<string>) => scope === 'all' || [...apps].every((name) => scope.has(name));
+const inScope = (scope: 'all' | Set<string>, apps: Set<string>) => scope === 'all' || (apps.size > 0 && [...apps].every((name) => !!name && scope.has(name)));
 
 /** Code a pending proposal would add, change or remove, compared with the current workspace. */
 function pendingExecutableChanges(changeSet: MetadataChangeSet, current: MetadataArtifact[], scope: 'all' | Set<string>): ExecutableChange[] {
@@ -68,7 +79,7 @@ function pendingExecutableChanges(changeSet: MetadataChangeSet, current: Metadat
   }
   // Existing code is only shown to users who may customize the app that owns it.
   return executableChanges(current, [...candidates.values()])
-    .map((change) => change.before && !inScope(scope, [change.before.app ?? '']) ? { ...change, before: undefined } : change);
+    .map((change) => change.before && !inScope(scope, new Set([change.before.app ?? ''])) ? { ...change, before: undefined } : change);
 }
 
 export function registerAiRoutes(
@@ -147,13 +158,13 @@ export function registerAiRoutes(
     return { revision: metadataRevision(current), artifacts: filtered.slice(cursor, cursor + limit), nextCursor: cursor + limit < filtered.length ? String(cursor + limit) : null, total: filtered.length };
   });
   app.post<{ Body: MetadataChangeSet }>('/api/v1/ai/change-sets/validate', (req, reply) => {
-    const token = requireToken(req, 'validate'); const current = loadStoredArtifacts(kernel); assertTokenApps(token, affectedApps(req.body, current));
+    const token = requireToken(req, 'validate'); const current = loadStoredArtifacts(kernel); assertTokenApps(token, affectedApps(kernel, req.body, current));
     const preview = previewMetadataChangeSet(kernel, current, req.body, { allowScripts: true });
     const { candidateArtifacts: _candidate, ...safe } = preview; audit('changeset.validate', { valid: preview.valid, diff: preview.diff }, token.id);
     return reply.status(preview.valid ? 200 : 422).send(safe);
   });
   app.post<{ Body: MetadataChangeSet }>('/api/v1/ai/proposals', (req, reply) => {
-    const token = requireToken(req, 'propose'); const current = loadStoredArtifacts(kernel); assertTokenApps(token, affectedApps(req.body, current));
+    const token = requireToken(req, 'propose'); const current = loadStoredArtifacts(kernel); assertTokenApps(token, affectedApps(kernel, req.body, current));
     const preview = previewMetadataChangeSet(kernel, current, req.body, { allowScripts: true });
     if (!preview.valid) { const { candidateArtifacts: _candidate, ...safe } = preview; return reply.status(422).send(safe); }
     const id = randomUUID(); const { candidateArtifacts: _candidate, ...safe } = preview;
@@ -164,7 +175,7 @@ export function registerAiRoutes(
   app.get('/api/designer/ai-proposals', (req) => {
     options.requireDesigner(req); const scope = options.designerScope(req); const current = loadStoredArtifacts(kernel);
     const rows = kernel.designerDb.prepare('SELECT p.*,t.name AS tokenName FROM "FW_AiProposal" p JOIN "FW_AiToken" t ON t.id=p.tokenId ORDER BY p.createdAt DESC').all() as any[];
-    return { data: rows.filter((row) => inScope(scope, affectedApps(JSON.parse(row.changeSetJson), current))).map((row) => {
+    return { data: rows.filter((row) => inScope(scope, affectedApps(kernel, JSON.parse(row.changeSetJson), current, row.previewJson))).map((row) => {
       const changeSet = JSON.parse(row.changeSetJson) as MetadataChangeSet;
       const changes = row.status === 'pending' ? pendingExecutableChanges(changeSet, current, scope) : [];
       return { id: row.id, tokenName: row.tokenName, status: row.status, createdAt: row.createdAt, reviewedAt: row.reviewedAt, reviewedBy: row.reviewedBy, changeSet, preview: JSON.parse(row.previewJson), result: row.resultJson ? JSON.parse(row.resultJson) : null, executableChanges: changes, canApprove: scope === 'all' || changes.length === 0 };
@@ -173,7 +184,7 @@ export function registerAiRoutes(
   app.post<{ Params: { id: string } }>('/api/designer/ai-proposals/:id/approve', (req, reply) => {
     const actor = options.requireDesigner(req); const row = kernel.designerDb.prepare('SELECT * FROM "FW_AiProposal" WHERE id=?').get(req.params.id) as any;
     if (!row) return reply.status(404).send({ error: 'Proposal not found' }); if (row.status !== 'pending') return reply.status(409).send({ error: 'Proposal has already been reviewed' });
-    const changeSet = JSON.parse(row.changeSetJson) as MetadataChangeSet; const current = loadStoredArtifacts(kernel); const scope = options.designerScope(req); const apps = affectedApps(changeSet, current);
+    const changeSet = JSON.parse(row.changeSetJson) as MetadataChangeSet; const current = loadStoredArtifacts(kernel); const scope = options.designerScope(req); const apps = affectedApps(kernel, changeSet, current, row.previewJson);
     if (!inScope(scope, apps)) return reply.status(403).send({ error: 'No customize permission for every affected app' });
     const preview = previewMetadataChangeSet(kernel, current, changeSet, { allowScripts: true });
     assertExecutableChangesAllowed(scope, current, preview.candidateArtifacts);
@@ -185,8 +196,8 @@ export function registerAiRoutes(
   });
   app.post<{ Params: { id: string } }>('/api/designer/ai-proposals/:id/reject', (req, reply) => {
     const actor = options.requireDesigner(req);
-    const row = kernel.designerDb.prepare('SELECT changeSetJson FROM "FW_AiProposal" WHERE id=?').get(req.params.id) as { changeSetJson: string } | undefined;
-    if (row && !inScope(options.designerScope(req), affectedApps(JSON.parse(row.changeSetJson), loadStoredArtifacts(kernel)))) return reply.status(403).send({ error: 'No customize permission for every affected app' });
+    const row = kernel.designerDb.prepare('SELECT changeSetJson,previewJson FROM "FW_AiProposal" WHERE id=?').get(req.params.id) as { changeSetJson: string; previewJson: string } | undefined;
+    if (row && !inScope(options.designerScope(req), affectedApps(kernel, JSON.parse(row.changeSetJson), loadStoredArtifacts(kernel), row.previewJson))) return reply.status(403).send({ error: 'No customize permission for every affected app' });
     const result = kernel.designerDb.prepare('UPDATE "FW_AiProposal" SET status=?,reviewedAt=CURRENT_TIMESTAMP,reviewedBy=? WHERE id=? AND status=?').run('rejected', actor, req.params.id, 'pending');
     if (!result.changes) return reply.status(409).send({ error: 'Proposal is missing or already reviewed' }); audit('proposal.reject', {}, undefined, actor, req.params.id); return { ok: true };
   });
@@ -196,7 +207,7 @@ export function registerAiRoutes(
     if (!row) return reply.status(404).send({ error: 'Proposal not found' });
     if (row.status === 'pending') return reply.status(409).send({ error: 'Review the pending proposal before deleting it' });
     const current = loadStoredArtifacts(kernel); const scope = options.designerScope(req);
-    const apps = affectedApps(JSON.parse(row.changeSetJson), current);
+    const apps = affectedApps(kernel, JSON.parse(row.changeSetJson), current, row.previewJson);
     if (!inScope(scope, apps)) return reply.status(403).send({ error: 'No customize permission for every affected app' });
     kernel.designerDb.prepare('DELETE FROM "FW_AiProposal" WHERE id=?').run(req.params.id);
     audit('proposal.delete', { previousStatus: row.status }, row.tokenId, actor, req.params.id);

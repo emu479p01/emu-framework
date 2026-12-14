@@ -22,6 +22,9 @@ export interface ExecutableChange {
 /** The properties that decide what code runs, on which target and in which order. */
 export interface ExecutableState {
   app?: string;
+  model?: string;
+  privileges?: string[];
+  imageInput?: { table: string; recordIdArgument: string; multiple?: boolean };
   code: string;
   executionMode?: string;
   target?: string;
@@ -40,6 +43,9 @@ function executableStates(artifacts: readonly MetadataArtifact[]): Map<string, E
     states.set(artifact.name, {
       kind: artifact.kind,
       app: artifact.app,
+      model: artifact.model,
+      privileges: artifact.kind === 'function' ? artifact.privileges : undefined,
+      imageInput: artifact.kind === 'function' ? artifact.imageInput : undefined,
       code: artifact.code ?? '',
       executionMode: artifact.kind === 'function' ? artifact.executionMode ?? 'transactional' : undefined,
       target: artifact.kind === 'scriptExtension' ? artifact.script : artifact.kind === 'functionExtension' ? artifact.function : undefined,

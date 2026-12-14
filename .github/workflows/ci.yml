@@ -48,3 +48,42 @@ jobs:
           curl --silent --fail http://127.0.0.1:2375/containers/json >/dev/null
           status=$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:2375/build)
           test "$status" = 403
+      - name: Replace a disposable app through the Compose proxy
+        shell: bash
+        run: |
+          set -euo pipefail
+          export EMU_UPDATER_TOKEN="$(openssl rand -hex 24)"
+          export EMU_VERSION="$(node -p "require('./package.json').version")"
+          cat > "$RUNNER_TEMP/ci-compose.yml" <<'YAML'
+          services:
+            app:
+              image: emu-app:ci
+            updater:
+              image: emu-updater:ci
+              environment:
+                EMU_UPDATER_LOCAL_IMAGE: emu-app:ci
+                EMU_UPDATER_PULL_POLICY: never
+          YAML
+          export COMPOSE_FILE="docker-compose.yml:$RUNNER_TEMP/ci-compose.yml"
+          trap 'docker compose down -v --remove-orphans' EXIT
+          docker compose up -d --wait --wait-timeout 180
+          original=$(docker inspect -f '{{.Id}}' emuframework-app)
+          docker compose exec -T -e EXPECTED_VERSION="$EMU_VERSION" updater node --input-type=module <<'JS'
+          import { readFile } from 'node:fs/promises';
+          import { setTimeout } from 'node:timers/promises';
+          const jobId = crypto.randomUUID();
+          const response = await fetch('http://127.0.0.1:3400/update', {
+            method: 'POST', headers: { authorization: 'Bearer ' + process.env.EMU_UPDATER_TOKEN },
+            body: JSON.stringify({ jobId, version: process.env.EXPECTED_VERSION })
+          });
+          if (response.status !== 202) throw new Error(await response.text());
+          for (let i = 0; i < 180; i++) {
+            await setTimeout(1000);
+            const job = JSON.parse(await readFile('/data/update-status.json', 'utf8'));
+            if (job.id !== jobId || job.status === 'failed') throw new Error(job.error || 'Unexpected update job');
+            if (job.status === 'succeeded') process.exit(0);
+          }
+          throw new Error('Update timed out');
+          JS
+          test "$(docker inspect -f '{{.Id}}' emuframework-app)" != "$original"
+          test "$(docker inspect -f '{{.State.Health.Status}}' emuframework-app)" = healthy

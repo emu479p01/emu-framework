@@ -94,6 +94,10 @@ describe('executable metadata requires FW_SystemAdminRole', () => {
   it('denies a non-admin editing code, execution mode or target', async () => {
     for (const artifact of executables) expectDenied(await put(developer, { ...artifact, code: `${artifact.code} // edited` }));
     expectDenied(await put(developer, { ...fn, executionMode: 'async' }));
+    expectDenied(await put(developer, { ...fn, privileges: ['Run'] }));
+    expectDenied(await put(developer, { ...fn, imageInput: { table: 'WEB_Plain', recordIdArgument: 'id' } }));
+    expectDenied(await put(developer, { ...fn, model: 'Extra' }));
+    expect((await stored('WEB_Fn'))?.model).toBe('Base');
     expect((await stored('WEB_Fn'))?.code).toBe(fn.code);
     expect((await stored('WEB_Fn'))?.executionMode).toBeUndefined();
   });
@@ -159,6 +163,20 @@ describe('executable metadata requires FW_SystemAdminRole', () => {
       operations: [upsert({ ...fn, app: 'other', model: 'Core' })],
     } });
     expect(response.statusCode).toBe(403);
+  });
+
+  it('retains the original app scope after a pending deletion becomes stale', async () => {
+    const token = await app.inject({ method: 'POST', url: '/api/system/ai-tokens', headers: admin, payload: { name: 'Delete', apps: ['web'], scopes: ['propose'] } });
+    const proposed = await app.inject({ method: 'POST', url: '/api/v1/ai/proposals', headers: { authorization: `Bearer ${token.json().token}` }, payload: {
+      version: 1, baseRevision: (await snapshot()).revision, source: 'ai',
+      operations: [{ op: 'delete', kind: form.kind, name: form.name }],
+    } });
+    expect(proposed.statusCode, proposed.body).toBe(201);
+    const id = proposed.json().id;
+    expect((await app.inject({ method: 'DELETE', url: '/api/designer/artifacts/table/WEB_Plain', headers: admin })).statusCode).toBe(200);
+    const url = `/api/designer/ai-proposals/${id}/reject`;
+    expect((await app.inject({ method: 'POST', url, headers: outsider })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'POST', url, headers: developer })).statusCode).toBe(200);
   });
 
   it('shows the code diff before AI approval and restricts approval and rejection', async () => {
