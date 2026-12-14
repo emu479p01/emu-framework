@@ -29,6 +29,8 @@ services:
       - updater
 
   updater:
+    depends_on:
+      - docker-socket-proxy
     image: ghcr.io/emu479p01/emu-framework-updater:${EMU_VERSION:-1.4.3}
     container_name: emuframework-updater
     environment:

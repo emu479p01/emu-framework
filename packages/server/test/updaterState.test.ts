@@ -62,3 +62,23 @@ describe('updater durable-state decisions', () => {
     )).toEqual(['NODE_VERSION=24.20.0', 'NODE_ENV=production', 'NEW_DEFAULT=yes', 'EMU_APP_TITLE=Custom']);
   });
 });
+
+it('checks the staging directory and nested entries before restoring', async () => {
+  const { mkdtemp, realpath, mkdir, symlink, writeFile, rm } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { validateRestoreStage } = await import('../src/updaterState.js');
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'emu-stage-'));
+  try {
+    const stage = join(root, 'job');
+    await mkdir(stage);
+    await writeFile(join(stage, 'file'), 'fixture');
+    await validateRestoreStage(stage);
+    await symlink(root, join(root, 'alias'), 'junction');
+    await expect(validateRestoreStage(join(root, 'alias', 'job'))).rejects.toThrow(/symbolic/);
+    await symlink(root, join(stage, 'link'), 'junction');
+    await expect(validateRestoreStage(stage)).rejects.toThrow(/symbolic/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

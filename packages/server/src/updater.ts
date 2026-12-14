@@ -3,7 +3,7 @@ import { copyFile, cp, lstat, mkdir, readFile, readdir, rename, rm, writeFile } 
 import { existsSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
-import { compareVersions, interruptedRestoreAction, isRestoreStagePath, isStableVersion, isValidJobId, isValidJobState, mergeContainerEnvironment, updateChangedState, type UpdaterPhase } from './updaterState.js';
+import { assertNoLinksOrSpecialFiles, validateRestoreStage, compareVersions, interruptedRestoreAction, isRestoreStagePath, isStableVersion, isValidJobId, isValidJobState, mergeContainerEnvironment, updateChangedState, type UpdaterPhase } from './updaterState.js';
 
 type JobStatus = 'pending' | 'running' | 'restarting' | 'succeeded' | 'failed';
 type RollbackStatus = 'not_required' | 'running' | 'succeeded' | 'failed';
@@ -56,12 +56,6 @@ function errorText(error: unknown): string {
 function insideDataRoot(path: string): boolean {
   const rel = relative(dataRoot, resolve(path));
   return rel !== '' && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\');
-}
-
-async function assertNoLinksOrSpecialFiles(path: string): Promise<void> {
-  const info = await lstat(path);
-  if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) throw new Error(`Unsupported symbolic link or special file: ${path}`);
-  if (info.isDirectory()) for (const name of await readdir(path)) await assertNoLinksOrSpecialFiles(join(path, name));
 }
 
 async function pathExists(path: string): Promise<boolean> {
@@ -312,8 +306,8 @@ async function update(request: UpdateRequest): Promise<void> {
     const currentVersion = old.Config.Labels?.['org.opencontainers.image.version'];
     if (typeof currentVersion !== 'string' || !isStableVersion(currentVersion)) {
       if (process.env.EMU_UPDATER_ALLOW_DOWNGRADE !== '1') throw new Error('Current application version is unknown; update blocked');
-    } else if (compareVersions(request.version, currentVersion) <= 0 && process.env.EMU_UPDATER_ALLOW_DOWNGRADE !== '1') {
-      throw new Error('Downgrades and same-version updates are disabled');
+    } else if (compareVersions(request.version, currentVersion) < 0 && process.env.EMU_UPDATER_ALLOW_DOWNGRADE !== '1') {
+      throw new Error('Downgrades are disabled');
     }
     await assertMountContinuity(old);
     const previousImage = old.Config.Image ? await docker<ImageInfo>('GET', `/images/${encodeURIComponent(old.Config.Image)}/json`) : null;
@@ -330,7 +324,7 @@ async function update(request: UpdateRequest): Promise<void> {
     const config: Record<string, unknown> = {
       ...candidateImage.Config,
       Env: mergeContainerEnvironment(old.Config.Env, previousImage?.Config.Env, candidateImage.Config.Env),
-      Labels: { ...(candidateImage.Config.Labels ?? {}), ...(old.Config.Labels ?? {}) },
+      Labels: { ...(candidateImage.Config.Labels ?? {}), ...(old.Config.Labels ?? {}), 'org.opencontainers.image.version': targetVersion },
       Image: image, HostConfig: old.HostConfig,
       NetworkingConfig: { EndpointsConfig: endpoints },
     };
@@ -375,7 +369,7 @@ async function rollbackRestore(request: RestoreRequest, recoveryPath: string, ca
 async function restore(request: RestoreRequest): Promise<void> {
   if (!Array.isArray(request.components) || request.components.some((item) => !['data', 'designer', 'fonts', 'files', 'archive'].includes(item))) throw new Error('Invalid restore components');
   if (!isRestoreStagePath(request.stagePath, restoreStageRoot, request.jobId)) throw new Error('Invalid restore stage path');
-  try { await assertNoLinksOrSpecialFiles(request.stagePath); }
+  try { await validateRestoreStage(request.stagePath); }
   catch (error) { throw new Error(`Invalid restore staging content: ${errorText(error)}`); }
   const recoveryPath = join(dataRoot, `restore-recovery-${request.jobId}`);
   let stopped = false;
@@ -386,6 +380,7 @@ async function restore(request: RestoreRequest): Promise<void> {
     await assertMountContinuity(current);
     await stopApp(); stopped = true;
     await patchState(restoreStatePath, request.jobId, { phase: 'snapshotting' });
+    await validateRestoreStage(request.stagePath);
     await snapshot(recoveryPath, restoreEntries(request.components));
     await patchState(restoreStatePath, request.jobId, { phase: 'restoring' });
     await replaceRestoreComponents(request);

@@ -1,4 +1,5 @@
-import { resolve } from 'node:path';
+import { lstat, readdir, realpath } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 
 export type UpdaterPhase =
   | 'preparing' | 'stopping' | 'snapshotting' | 'switching' | 'restoring'
@@ -27,23 +28,23 @@ export function isValidJobState(value: unknown): value is { id: string; status: 
   const state = value as Record<string, unknown>;
   const statuses = ['pending', 'running', 'restarting', 'succeeded', 'failed'];
   const phases = ['preparing', 'stopping', 'snapshotting', 'switching', 'restoring', 'verifying', 'completed', 'rolling_back', 'rolled_back', 'recovery_required'];
-  if (typeof state.id !== 'string' || !isValidJobId(state.id) || !statuses.includes(String(state.status))) return false;
-  if (state.phase !== undefined && !phases.includes(String(state.phase))) return false;
-  if (state.rollbackStatus !== undefined && !['not_required', 'running', 'succeeded', 'failed'].includes(String(state.rollbackStatus))) return false;
+  if (typeof state.id !== 'string' || !isValidJobId(state.id) || (typeof state.status !== 'string' || !statuses.includes(state.status))) return false;
+  if (state.phase !== undefined && (typeof state.phase !== 'string' || !phases.includes(state.phase))) return false;
+  if (state.rollbackStatus !== undefined && (typeof state.rollbackStatus !== 'string' || !['not_required', 'running', 'succeeded', 'failed'].includes(state.rollbackStatus))) return false;
   if (state.recoveryRequired !== undefined && typeof state.recoveryRequired !== 'boolean') return false;
   for (const key of ['recoveryPath', 'stagePath', 'requestedAt', 'updatedAt', 'error', 'targetVersion', 'backupPath']) {
     if (state[key] !== undefined && typeof state[key] !== 'string') return false;
   }
   if (state.components !== undefined) {
     const validComponents = ['data', 'designer', 'fonts', 'files', 'archive'];
-    if (!Array.isArray(state.components) || state.components.some((item) => !validComponents.includes(String(item)))) return false;
+    if (!Array.isArray(state.components) || state.components.some((item) => typeof item !== 'string' || !validComponents.includes(item))) return false;
   }
   if (state.testMode !== undefined && typeof state.testMode !== 'boolean') return false;
   return true;
 }
 
 export function isRestoreStagePath(stagePath: string, configuredJobRoot: string, jobId: string): boolean {
-  return resolve(stagePath) === resolve(configuredJobRoot, jobId) && isValidJobId(jobId);
+  return stagePath === resolve(configuredJobRoot, jobId) && isValidJobId(jobId);
 }
 
 export function updateChangedState(
@@ -85,4 +86,17 @@ export function mergeContainerEnvironment(current: unknown, previousImage: unkno
     if (!previous.has(key) || previous.get(key) !== value) merged.set(key, value);
   }
   return [...merged].map(([key, value]) => `${key}=${value}`);
+}
+
+export async function assertNoLinksOrSpecialFiles(path: string): Promise<void> {
+  const info = await lstat(path);
+  if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) throw new Error(`Unsupported symbolic link or special file: ${path}`);
+  if (info.isDirectory()) for (const name of await readdir(path)) await assertNoLinksOrSpecialFiles(join(path, name));
+}
+
+export async function validateRestoreStage(path: string): Promise<void> {
+  if (await realpath(path) !== resolve(path) || !(await lstat(path)).isDirectory()) {
+    throw new Error('Expected a restore directory without symbolic links');
+  }
+  await assertNoLinksOrSpecialFiles(path);
 }
