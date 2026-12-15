@@ -3,9 +3,9 @@ import type { DataContext } from '@emu/core';
 
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
 export const MIN_PASSWORD_LENGTH = 12;
-/** Failed sign-ins per username before the username is locked. */
+/** Failed sign-ins per username and client address before that pair is locked. */
 export const LOGIN_MAX_FAILURES = 5;
-/** How long a locked username stays locked. Failures older than this start a new count. */
+/** How long a locked pair stays locked. Failures older than this start a new count. */
 export const LOGIN_LOCK_MS = 15 * 60 * 1000;
 const LOGIN_RECORD_RETENTION_MS = 24 * 60 * 60 * 1000;
 
@@ -70,13 +70,6 @@ export function loginLockKey(username: string): string {
   return username.length <= 128 ? username : `sha256:${createHash("sha256").update(username).digest("hex")}:${username.slice(0, 64)}`;
 }
 
-/**
- * Failed sign-ins per username across all client addresses before the username is locked for everyone.
- * It is far above LOGIN_MAX_FAILURES so one attacker cannot lock an account with a handful of requests,
- * but a distributed guessing run against one name is still stopped. An administrator can unlock it.
- */
-export const LOGIN_USER_MAX_FAILURES = 50;
-
 /** Lock row for one username from one client address. Usernames cannot contain '|', so the pair is unambiguous. */
 function pairKey(username: string, ip: string): string {
   return `ip:${ip}|${loginLockKey(username)}`;
@@ -97,15 +90,9 @@ function lockedUntilOf(db: SqliteHandle, key: string, now: number): string | nul
   return Date.parse(row.lockedUntil) > now ? row.lockedUntil : null;
 }
 
-/**
- * Returns the lock expiry (ISO) while sign-in is locked, otherwise null. Persisted in FW_LoginLock.
- * With a client address, the lock applies to that username from that address, or to the username
- * everywhere once it has had LOGIN_USER_MAX_FAILURES failures. Without one, only the username-wide row counts.
- */
+/** HTTP sign-ins are isolated by client address, including after upgrades. */
 export function activeLoginLock(db: SqliteHandle, username: string, now: number = Date.now(), ip?: string): string | null {
-  const userWide = lockedUntilOf(db, loginLockKey(username), now);
-  if (ip === undefined) return userWide;
-  return lockedUntilOf(db, pairKey(username, ip), now) ?? userWide;
+  return lockedUntilOf(db, ip === undefined ? loginLockKey(username) : pairKey(username, ip), now);
 }
 
 function countFailure(db: SqliteHandle, key: string, max: number, now: number): { locked: boolean; lockedUntil: string | null } {
@@ -123,20 +110,9 @@ function countFailure(db: SqliteHandle, key: string, max: number, now: number): 
   return { locked: lockedUntil !== null, lockedUntil };
 }
 
-/**
- * Counts one failed sign-in. With a client address the failure counts against that username+address
- * (locked after LOGIN_MAX_FAILURES) and against the username overall (locked after LOGIN_USER_MAX_FAILURES),
- * so a stranger cannot lock someone else's account from another address. Without an address it keeps the
- * older username-only behavior.
- */
 export function recordLoginFailure(db: SqliteHandle, username: string, now: number = Date.now(), ip?: string): { locked: boolean; lockedUntil: string | null } {
-  const key = loginLockKey(username);
-  let outcome: { locked: boolean; lockedUntil: string | null };
-  if (ip === undefined) outcome = countFailure(db, key, LOGIN_MAX_FAILURES, now);
-  else {
-    outcome = countFailure(db, pairKey(username, ip), LOGIN_MAX_FAILURES, now);
-    countFailure(db, key, LOGIN_USER_MAX_FAILURES, now);
-  }
+  const key = ip === undefined ? loginLockKey(username) : pairKey(username, ip);
+  const outcome = countFailure(db, key, LOGIN_MAX_FAILURES, now);
   // Keep the table bounded when attackers try many distinct usernames.
   db.prepare('DELETE FROM "FW_LoginLock" WHERE lastFailureAt < ? AND (lockedUntil IS NULL OR lockedUntil < ?)')
     .run(new Date(now - LOGIN_RECORD_RETENTION_MS).toISOString(), new Date(now).toISOString());
