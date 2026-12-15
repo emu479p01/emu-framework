@@ -4,7 +4,7 @@
 
 EmuFramework is a metadata-driven TypeScript framework for building and operating business applications. This repository contains the framework source, tests, container definitions, and release tooling. Installation guides, tutorials, usage instructions, and detailed reference material live in the separate [EmuFramework documentation repository](https://github.com/emu479p01/emu-framework-docs).
 
-Current framework version: **1.4.4**
+Current framework version: **1.4.5**
 
 ## What it provides
 
@@ -41,44 +41,41 @@ New framework releases use exactly three components: **`Major.Minor.Patch`**.
 The latest canonical English release note remains below because the release workflow copies this marked block into the GitHub Release. The [release-note archive](release-notes/README.md) contains historical notes and guidance for future releases.
 
 <!-- release-notes:start -->
-## PU — EmuFramework v1.4.4
+## PU — EmuFramework v1.4.5
 
 ### Summary
 
-Framework administrators now control changes to executable Designer content. This update also revises migrated Designer access, limits login attempts and restricts updater access to Docker.
+This patch improves spreadsheet imports, record validation, archiving and sign-in reliability. Administrators can review existing data and access grants after upgrading.
 
 ### Improvements
 
-- Review code differences before approving AI proposals.
-- Review revoked customization grants in Security Users and restore access individually where appropriate.
+- Administrators can find records that need correction without blocking edits to unrelated fields.
+- Administrators can review remaining customization grants for non-administrators and clear sign-in lockouts.
 
 ### Fixes
 
-- Designer and AI approvals enforce code permissions on the server. Rejecting a proposal also requires access to its scope.
-- Login requests are limited to 10 per minute per IP address. Five failed attempts lock the account for 15 minutes.
-- The updater checks the installed version, validates restore files and state, and uses timing-safe token comparison.
+- Spreadsheet imports preserve column positions and handle dates consistently. Exports protect text that spreadsheet software might interpret as a formula.
+- The server validates changed values and reports when a record disappeared before the update completed.
+- Restored records can be archived again. Archive and restore operations keep the catalog consistent with stored records.
+- Sign-in limits distinguish users sharing a proxy. This patch also updates attachment access checks, integration requests, backup handling and API error responses.
 
 ### Breaking changes and migration
 
-Only framework administrators can create, change or delete scripts, functions and their extensions. This also applies when removing an app or model would delete code or changing a layer would alter execution. Existing code continues to run. Designers can still edit forms with the appropriate access. Regranting customization access does not grant code authoring rights.
-
-On first startup the migration revokes customization grants marked as migration-created for non-administrators. Review the affected users after startup. Grants last edited by an administrator remain in place. An older migration may have overwritten the attribution of an earlier manual grant. Check the audit list and regrant any such access in Users & Security.
+No manual database migration is required. Existing records are not rewritten. Correct invalid values when editing the affected fields.
 
 ### Upgrade notes
 
-1. Back up the data and Designer databases together, along with file and archive storage. Record the current volume names.
-2. For Docker deployments, update the Compose definition as well as both images. Preserve existing volume names and secrets. Deploy the pinned socket proxy with the updater and application at 1.4.4. Keep the proxy on its private network. Use a direct directory path for restore staging. Symbolic links in the path or its contents are rejected.
-3. For source installations, use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
-4. Behind a reverse proxy, set `EMU_TRUST_PROXY` to trusted proxy addresses or CIDRs, or a fixed hop count where every request follows the same route. The default trusts no proxy. The value `true` is rejected. IP limits apply per server process.
-5. Check application and updater health, review Designer access and verify that login limits work with your reverse proxy. The updater refuses downgrades and updates from an unknown version by default.
+1. Back up the data and Designer databases together with file and archive storage. Preserve volume names and secrets.
+2. Update both Docker images to 1.4.5. For source installations use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
+3. Check trusted proxy settings, sign-in, customization grants and outbound integrations. Review any integration that relies on private network destinations before deploying.
 
 ### Validation
 
-Run version and release checks, type checking, automated tests, production builds and the Docker integration checks before deployment.
+Run the release policy, type checks, automated tests, production builds and container smoke tests. Verify a representative import and an archive and restore cycle on a copy of your data.
 
 ### Known issues
 
-Existing scripts still run with server privileges. Review stored code and limit administrator access. The Docker proxy limits API access but cannot validate all container creation settings. The updater still shares the application data volume.
+Existing scripts run with server privileges. Review stored code and limit administrator access. The updater still shares the application data volume.
 <!-- release-notes:end -->
 
 ## Repository structure
