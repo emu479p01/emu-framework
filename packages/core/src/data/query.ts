@@ -77,8 +77,10 @@ export class Query implements Iterable<Record> {
   }
 
   limit(n: number, offset = 0): this {
-    this.limitN = n;
-    this.offsetN = offset;
+    // Negative or fractional values must never reach SQL: LIMIT -1 means "no limit" in SQLite.
+    const whole = (value: number) => (Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0);
+    this.limitN = whole(n);
+    this.offsetN = whole(offset);
     return this;
   }
 
