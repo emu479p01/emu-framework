@@ -75,7 +75,7 @@ const SECURE_COOKIES = process.env.NODE_ENV === 'production' || process.env.EMU_
 const PROTECTED_TABLES = new Set([
   'FW_User', 'FW_UserRole', 'FW_AppAccess', 'FW_Session', 'FW_WebArtifact', 'FW_NavigationItem', 'FW_Blob', 'FW_Attachment',
   'FW_Migration', 'FW_ViewToken', 'FW_ViewTokenScope', 'FW_DataJob', 'FW_ArchivePolicy',
-  'FW_LoginLock', 'FW_AccessRevocationAudit', 'FW_AppAccessOrigin',
+  'FW_LoginLock', 'FW_AccessRevocationAudit', 'FW_AppAccessOrigin', 'FW_ArchiveUndo',
 ]);
 const SETUP_TTL_MS = 15 * 60 * 1000;
 const SETUP_MAX_FAILURES = 10;

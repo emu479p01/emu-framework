@@ -34,6 +34,32 @@ function openCatalog(): Database.Database {
   ); CREATE INDEX IF NOT EXISTS ArchiveEntityDateIdx ON documents(entityName,businessDate);`);
   return db;
 }
+// The catalog is a separate SQLite database. Commit an undo record in the live
+// database first, then clear it in the same transaction as the live changes.
+// If the process dies after publishing the catalog but before the live commit,
+// the undo record survives and startup repairs the catalog before serving it.
+function finishCatalogChange(kernel: Kernel, id: string): void {
+  kernel.db.prepare('DELETE FROM FW_ArchiveUndo WHERE archiveId=?').run(id);
+}
+
+export function recoverArchiveCatalog(kernel: Kernel): void {
+  kernel.db.exec(`CREATE TABLE IF NOT EXISTS FW_ArchiveUndo (
+    archiveId TEXT PRIMARY KEY, operation TEXT NOT NULL, previousRestore TEXT
+  )`);
+  const pending = kernel.db.prepare('SELECT * FROM FW_ArchiveUndo').all() as Array<{
+    archiveId: string; operation: string; previousRestore: string | null;
+  }>;
+  if (!pending.length) return;
+  const catalog = openCatalog();
+  try {
+    for (const change of pending) {
+      if (change.operation === 'archive') catalog.prepare('DELETE FROM documents WHERE archiveId=?').run(change.archiveId);
+      else catalog.prepare('UPDATE documents SET restoredAt=? WHERE archiveId=?').run(change.previousRestore, change.archiveId);
+      finishCatalogChange(kernel, change.archiveId);
+    }
+  } finally { catalog.close(); }
+}
+
 async function directorySize(path: string): Promise<number> {
   try { let total = 0; for (const entry of await readdir(path, { withFileTypes: true })) { const full = join(path, entry.name); total += entry.isDirectory() ? await directorySize(full) : entry.isFile() ? (await stat(full)).size : 0; } return total; } catch { return 0; }
 }
@@ -101,11 +127,9 @@ async function archiveBatch(kernel: Kernel, entity: DataEntityMeta, policy: Reco
         if (policy.includeAttachments) payload.attachments = await attachmentPayload(kernel, parents, archiveId);
         const bytes = Buffer.from(JSON.stringify(payload)); const checksum = createHash('sha256').update(bytes).digest('hex'); const payloadRelative = `documents/${entity.name}/${archiveId}.json`; safeRelative(archiveStoragePath(), payloadRelative);
         const target = join(archiveStoragePath(), ...payloadRelative.split('/')); const temporary = `${target}.tmp`; await mkdir(dirname(target), { recursive: true }); await writeFile(temporary, bytes); await rename(temporary, target);
-        // Step 1 (above): the payload file exists, but no catalog row refers to it yet.
-        // Step 2: the live deletes and the catalog row run in one kernel transaction. The catalog row is the last statement,
-        // so it is written only after every data statement succeeded. If the transaction fails or the commit fails, the
-        // deletes roll back and the catalog row is removed again.
+        // No live records are removed until the payload is ready.
         const liveFiles = parents.flatMap((parent) => (kernel.db.prepare(`SELECT b.storageKey FROM "FW_Attachment" a JOIN "FW_Blob" b ON b.blobId=a.blobId WHERE a.parentTable=? AND a.parentId=?`).all(parent.table, parent.id) as Array<{ storageKey: string }>).map((item) => item.storageKey));
+        kernel.db.prepare("INSERT INTO FW_ArchiveUndo VALUES (?, 'archive', NULL)").run(archiveId);
         try {
           ctx.tts(() => {
             ctx.guardWrite(() => kernel.assertArtifactWritable(entity.name));
@@ -117,13 +141,17 @@ async function archiveBatch(kernel: Kernel, entity: DataEntityMeta, policy: Reco
             for (const source of entity.lines ?? []) for (const line of ctx.select(source.table).where(source.parentReference, '=', header.id!).toArray()) line.delete();
             header.delete();
             catalog.prepare('INSERT INTO documents (archiveId,entityName,businessKey,businessDate,payloadPath,checksum,bytes,createdAt,createdBy) VALUES (?,?,?,?,?,?,?,?,?)').run(archiveId, entity.name, keyText, String(payload.businessDate ?? ''), payloadRelative, checksum, bytes.length, new Date().toISOString(), actor);
+            finishCatalogChange(kernel, archiveId);
           });
         } catch (error) {
           catalog.prepare('DELETE FROM documents WHERE archiveId=?').run(archiveId);
+          finishCatalogChange(kernel, archiveId);
           await unlink(target).catch(() => undefined);
           throw error;
         }
-        for (const storageKey of liveFiles) { const liveRoot = attachmentStoragePath(); const path = resolve(liveRoot, ...storageKey.split('/')); if (path.startsWith(`${liveRoot}${sep}`)) await unlink(path).catch(() => undefined); }
+        for (const storageKey of liveFiles) {
+          if (kernel.db.prepare('SELECT 1 FROM FW_Blob WHERE storageKey=?').get(storageKey)) continue;
+          const liveRoot = attachmentStoragePath(); const path = resolve(liveRoot, ...storageKey.split('/')); if (path.startsWith(`${liveRoot}${sep}`)) await unlink(path).catch(() => undefined); }
         archived += 1;
       } catch (error) { failed.push({ key: keyText, error: error instanceof Error ? error.message : String(error) }); }
     }
@@ -132,6 +160,7 @@ async function archiveBatch(kernel: Kernel, entity: DataEntityMeta, policy: Reco
 }
 
 export function registerArchiveRoutes(app: FastifyInstance, kernel: Kernel, requireAdmin: (request: FastifyRequest) => string): void {
+  recoverArchiveCatalog(kernel);
   void mkdir(archiveStoragePath(), { recursive: true }).catch((error) => app.log.error(error, 'Archive storage initialization failed'));
   let schedulerRunning = false;
   const runScheduled = async () => {
@@ -189,8 +218,7 @@ export function registerArchiveRoutes(app: FastifyInstance, kernel: Kernel, requ
       const document = catalog.prepare('SELECT * FROM documents WHERE archiveId=?').get(request.params.archiveId) as { entityName: string; businessKey: string; payloadPath: string; checksum: string; restoredAt: string | null } | undefined; if (!document) return reply.status(404).send({ error: 'Archived document was not found' });
       const entity = entityOrThrow(kernel, document.entityName); const bytes = await readFile(join(archiveStoragePath(), safeRelative(archiveStoragePath(), document.payloadPath))); if (createHash('sha256').update(bytes).digest('hex') !== document.checksum) return reply.status(422).send({ error: 'Archived document checksum failed' }); const payload = JSON.parse(bytes.toString('utf8')) as ArchivePayload;
       const ctx = kernel.context({ user: actor }); let query = ctx.select(entity.rootTable); for (const key of entity.businessKey) query = query.where(key, '=', payload.header[key] as any); if (query.firstOnly()) return reply.status(409).send({ restored: false, skipped: true, reason: 'Business key already exists' });
-      // All-or-nothing: the data, the attachment rows and the catalog flag run in one kernel transaction. Blob files are copied
-      // to new live keys inside it and removed again if it fails. The catalog flag is the last statement and is reverted on failure.
+      kernel.db.prepare("INSERT INTO FW_ArchiveUndo VALUES (?, 'restore', ?)").run(request.params.archiveId, document.restoredAt);
       const copied: string[] = []; const liveRoot = attachmentStoragePath();
       try {
         return ctx.tts(() => {
@@ -210,11 +238,13 @@ export function registerArchiveRoutes(app: FastifyInstance, kernel: Kernel, requ
             kernel.db.prepare(`INSERT INTO "FW_Attachment" (createdAt,createdBy,modifiedAt,modifiedBy,attachmentId,parentTable,parentId,kind,name,blobId,text,url) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(now,actor,now,actor,attachmentId,String(old.parentTable),parentId,String(old.kind),String(old.name),blobId,old.text ?? null,old.url ?? null);
           }
           catalog.prepare('UPDATE documents SET restoredAt=? WHERE archiveId=?').run(new Date().toISOString(), request.params.archiveId);
+          finishCatalogChange(kernel, request.params.archiveId);
           return { restored: true, skipped: false, attachments: payload.attachments?.length ?? 0, ...result };
         });
       } catch (error) {
-        await Promise.all(copied.map((path) => unlink(path).catch(() => undefined)));
         catalog.prepare('UPDATE documents SET restoredAt=? WHERE archiveId=?').run(document.restoredAt, request.params.archiveId);
+        finishCatalogChange(kernel, request.params.archiveId);
+        await Promise.all(copied.map((path) => unlink(path).catch(() => undefined)));
         throw error;
       }
     } finally { catalog.close(); }

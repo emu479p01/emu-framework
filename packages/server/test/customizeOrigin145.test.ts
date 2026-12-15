@@ -39,6 +39,8 @@ describe('PU 1.4.5 Customize origin (S1)', () => {
     const row = kernel.db.prepare(`SELECT modifiedBy, canCustomize FROM "FW_AppAccess" WHERE userId=?`).get(migrated) as { modifiedBy: string; canCustomize: number };
     expect(row).toEqual({ modifiedBy: 'admin', canCustomize: 1 });
 
+    const unrelated = await first.inject({ method: 'PATCH', url: `/api/system/security/users/${byAdmin}`, headers: admin, payload: { displayName: 'New name', appAccess: [{ appName: 'erp', canOpen: true, canCustomize: true }] } });
+    expect(unrelated.statusCode).toBe(200);
     // The review list shows both before the migration runs, with their origin.
     const before = await first.inject({ method: 'GET', url: '/api/system/security/customize-review', headers: admin });
     expect(before.json().data.map((entry: { username: string; source: string }) => [entry.username, entry.source])).toEqual([['by-admin', 'unknown'], ['migrated', 'migration']]);

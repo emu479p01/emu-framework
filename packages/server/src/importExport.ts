@@ -58,7 +58,7 @@ function formatExportCell(kernel: Kernel, table: TableMeta, fieldName: string, v
   return value;
 }
 
-function safeCsvCell(value: unknown): unknown {
+export function safeCsvCell<T>(value: T): T | string {
   if (typeof value !== 'string') return value;
   return /^[\s]*[=+\-@]/.test(value) ? `'${value}` : value;
 }
@@ -103,7 +103,7 @@ async function parseXlsxFile(buffer: Buffer): Promise<ParsedFile> {
     const row = ws.getRow(i);
     if (row.cellCount === 0) continue;
     const obj: { [column: string]: unknown } = {};
-      columns.forEach(({ name, index }) => {
+    columns.forEach(({ name, index }) => {
       obj[name] = normalizeCellValue(row.getCell(index).value);
     });
     if (Object.values(obj).every((v) => v === null || v === undefined || v === '')) continue;
@@ -178,7 +178,7 @@ export function registerImportExportRoutes(app: FastifyInstance, kernel: Kernel,
         return reply.send(Buffer.from(buffer));
       }
 
-      const csv = stringifyCsvSync([headers, ...rows.map((row) => columns.map((c) => safeCsvCell(formatExportCell(kernel, table, c, row[c]))))]);
+      const csv = stringifyCsvSync([headers.map(safeCsvCell), ...rows.map((row) => columns.map((c) => safeCsvCell(formatExportCell(kernel, table, c, row[c]))))]);
       reply.header('Content-Type', 'text/csv; charset=utf-8');
       reply.header('Content-Disposition', `attachment; filename="${table.name}.csv"`);
       return reply.send('﻿' + csv);

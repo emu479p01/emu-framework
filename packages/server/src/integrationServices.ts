@@ -140,11 +140,16 @@ const pinnedTransport: HttpTransport = (url, init) => new Promise((resolve, reje
       else callback(null, init.address, family);
     },
   }, (res) => {
-    const headers = new Headers();
-    for (const [name, value] of Object.entries(res.headers)) for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value]) headers.append(name, item);
-    const status = res.statusCode ?? 502;
-    if ([204, 205, 304].includes(status)) { res.resume(); resolve(new Response(null, { status, headers })); return; }
-    resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers }));
+    try {
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(res.headers)) for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value]) headers.append(name, item);
+      const status = res.statusCode ?? 502;
+      if ([204, 205, 304].includes(status)) { res.resume(); resolve(new Response(null, { status, headers })); return; }
+      resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers }));
+    } catch (error) {
+      res.destroy();
+      reject(error);
+    }
   });
   req.on('error', reject);
   req.end(init.body);

@@ -88,11 +88,16 @@ export function registerUserSecurityRoutes(
   const replaceAssignments = (id: number, username: string, roles: string[], grants: ReturnType<typeof validateAssignments>['appAccess'], actor: string) => {
     ensureAppAccessOriginTable(kernel.db);
     // A Customize grant that stays on keeps the source it had; one that is newly granted is an administrator grant.
+    const previous = new Set(rowsFor(id).appAccess.filter((grant) => grant.canCustomize).map((grant) => grant.appName));
     const sources = new Map((kernel.db.prepare('SELECT appName, source FROM "FW_AppAccessOrigin" WHERE userId=?').all(id) as { appName: string; source: string }[])
       .map((row) => [row.appName, row.source]));
     kernel.db.prepare('DELETE FROM "FW_AppAccessOrigin" WHERE userId=?').run(id);
     const originInsert = kernel.db.prepare('INSERT INTO "FW_AppAccessOrigin" (userId, appName, source) VALUES (?,?,?)');
-    for (const grant of grants) if (grant.canCustomize) originInsert.run(id, grant.appName, sources.get(grant.appName) === 'migration' ? 'migration' : 'admin');
+    for (const grant of grants) {
+      if (!grant.canCustomize) continue;
+      const source = previous.has(grant.appName) ? sources.get(grant.appName) : 'admin';
+      if (source) originInsert.run(id, grant.appName, source);
+    }
     kernel.db.prepare('DELETE FROM "FW_UserRole" WHERE userId=?').run(id);
     kernel.db.prepare('DELETE FROM "FW_AppAccess" WHERE userId=?').run(id);
     const roleInsert = kernel.db.prepare(`INSERT INTO "FW_UserRole" (createdAt,createdBy,modifiedAt,modifiedBy,userId,username,role) VALUES (CURRENT_TIMESTAMP,?,CURRENT_TIMESTAMP,?,?,?,?)`);

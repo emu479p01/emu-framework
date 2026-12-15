@@ -118,7 +118,7 @@ describe('server', () => {
   });
 
   it('coerces numeric filters (enum status)', async () => {
-    await app.inject({
+    const customer = await app.inject({
       method: 'POST',
       url: '/api/data/ERP_CustTable',
       headers: auth(),
@@ -129,7 +129,7 @@ describe('server', () => {
       url: '/api/data/ERP_SalesTable',
       headers: auth(),
       // status is read-only and receives its numeric default (0) on create
-      payload: { salesId: 'SO-1', custId: 1 },
+      payload: { salesId: 'SO-1', custId: customer.json().id },
     });
     const res = await app.inject({
       method: 'GET',

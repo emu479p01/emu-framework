@@ -921,21 +921,17 @@ export function registerDesignerRoutes(
     if (designerScope(req) !== 'all') {
       return reply.status(403).send({ error: 'Reload requires a framework administrator role' });
     }
-    try {
-      // Discover any new apps/ folders and load them
-      (kernel as any).discoverAndLoadApps?.();
-      // Re-apply current web artifacts so registry is fresh
-      const stored = loadStored(kernel);
-      lastErrors = kernel.applyWebArtifacts(stored as unknown as AnyMeta[]);
-      // Ensure schema for any new tables from file apps
-      kernel.sync();
-      return {
-        ok: true,
-        apps: kernel.registry.loadedApps(),
-        errors: lastErrors,
-      };
-    } catch (e: any) {
-      return reply.status(500).send({ error: e?.message || String(e) });
-    }
+    // Discover any new apps/ folders and load them
+    (kernel as any).discoverAndLoadApps?.();
+    // Re-apply current web artifacts so registry is fresh
+    const stored = loadStored(kernel);
+    lastErrors = kernel.applyWebArtifacts(stored as unknown as AnyMeta[]);
+    // Ensure schema for any new tables from file apps
+    kernel.sync();
+    return {
+      ok: true,
+      apps: kernel.registry.loadedApps(),
+      errors: lastErrors,
+    };
   });
 }

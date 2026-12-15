@@ -20,9 +20,13 @@ const MAX_BACKUP_BYTES = 512 * 1024 * 1024;
 export interface BackupZipLimits { maxEntries: number; maxUncompressedBytes: number }
 export const BACKUP_ZIP_LIMITS: BackupZipLimits = { maxEntries: 100_000, maxUncompressedBytes: 2 * 1024 * 1024 * 1024 };
 export function unzipBackupEntries(buffer: Buffer, limits: BackupZipLimits = BACKUP_ZIP_LIMITS): Record<string, Uint8Array> {
+  const names = new Set<string>();
   let entries = 0; let declared = 0;
   // The filter sees each entry's declared sizes before it is inflated, so an oversized entry is refused before any allocation.
   const files = unzipSync(buffer, { filter(file) {
+    if (names.has(file.name)) throw new Error('Duplicate backup entry');
+    names.add(file.name);
+    if (file.compression === 0 && file.size !== file.originalSize) throw new Error('Invalid stored backup size');
     entries += 1; declared += file.originalSize;
     if (entries > limits.maxEntries) throw new Error('Backup contains too many files');
     if (declared > limits.maxUncompressedBytes) throw new Error('Backup expands beyond the uncompressed size limit');

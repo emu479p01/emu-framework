@@ -1,3 +1,4 @@
+import { recoverArchiveCatalog } from '../src/archive.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -108,5 +109,22 @@ describe('archive and restore are atomic and repeatable', () => {
     const restored = await app.inject({ method: 'POST', url: `/api/system/archive/documents/${doc.archiveId}/restore`, headers: auth });
     expect(restored.json()).toMatchObject({ restored: true, inserted: 1, linesInserted: 1 });
     expect(liveSalesIds()).toContain('RS-1');
+  });
+
+  it('repairs catalog writes left by interrupted live transactions exactly once', async () => {
+    const catalog = new Database(catalogPath);
+    try {
+      catalog.exec("INSERT INTO documents VALUES ('pending-restore','test','key',NULL,'pending.json','test',1,'test','test',NULL)");
+      const doc = { archiveId: 'pending-restore' };
+      kernel.db.prepare("INSERT INTO FW_ArchiveUndo VALUES (?, 'restore', NULL)").run(doc.archiveId);
+      catalog.prepare("UPDATE documents SET restoredAt='interrupted' WHERE archiveId=?").run(doc.archiveId);
+      kernel.db.prepare("INSERT INTO FW_ArchiveUndo VALUES ('unfinished', 'archive', NULL)").run();
+      catalog.exec("INSERT INTO documents VALUES ('unfinished','test','key',NULL,'unfinished.json','test',1,'test','test',NULL)");
+      recoverArchiveCatalog(kernel);
+      recoverArchiveCatalog(kernel);
+      expect(catalog.prepare('SELECT restoredAt FROM documents WHERE archiveId=?').get(doc.archiveId)).toEqual({ restoredAt: null });
+      expect(catalog.prepare("SELECT 1 FROM documents WHERE archiveId='unfinished'").get()).toBeUndefined();
+      expect(kernel.db.prepare('SELECT 1 FROM FW_ArchiveUndo').get()).toBeUndefined();
+    } finally { catalog.close(); }
   });
 });

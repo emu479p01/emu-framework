@@ -6,7 +6,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { DataContext, Kernel } from '@emu/core';
-import { SecurityError, ValidationError } from '@emu/core';
+import { SecurityError, ValidationError, fieldsWithSystem, storageField } from '@emu/core';
 import { attachmentStoragePath } from './storagePaths.js';
 
 export { attachmentStoragePath } from './storagePaths.js';
@@ -108,10 +108,10 @@ function assertParent(kernel: Kernel, ctx: DataContext, table: string, id: numbe
   if (operation !== 'read') kernel.assertArtifactWritable(table);
   if (!kernel.registry.hasTable(table) || table.startsWith('FW_')) throw Object.assign(new Error(`Unknown table '${table}'`), { statusCode: 404 });
   if (!ctx.policy.can(table, operation)) throw new SecurityError(`Access denied: ${operation} on '${table}'`);
-  const scope = operation === 'read' ? ctx.policy.rowScope?.(table) : undefined;
-  const scopeField = scope ? kernel.registry.getTable(table).fields.find((field) => field.name === scope.field) : undefined;
+  const scope = ctx.policy.rowScope?.(table);
+  const scopeField = scope ? fieldsWithSystem(kernel.registry.getTable(table)).find((field) => field.name === scope.field) : undefined;
   if (scope && !scopeField) throw new SecurityError(`Invalid row scope for '${table}'`);
-  const found = kernel.db.prepare(`SELECT id FROM "${table}" WHERE id=?${scope ? ` AND "${scopeField!.name}"=?` : ''}`).get(...(scope ? [id, scope.value] : [id]));
+  const found = kernel.db.prepare(`SELECT id FROM "${table}" WHERE id=?${scope ? ` AND "${storageField(scopeField!.name)}"=?` : ''}`).get(...(scope ? [id, scope.value] : [id]));
   if (!found) throw Object.assign(new Error(`${table} record ${id} was not found`), { statusCode: 404 });
 }
 
