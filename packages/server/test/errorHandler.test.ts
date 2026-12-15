@@ -26,9 +26,9 @@ describe('error handler', () => {
     expect(res.json()).toEqual({ error: 'status 404' });
   });
 
-  it.each(['999', 'nan', '200'])('falls back to 500 for a non-error status (%s)', async (path) => {
+  it.each(['999', 'nan', '200'])('falls back to 500 with a generic message for a non-error status (%s)', async (path) => {
     const res = await app.inject({ method: 'GET', url: `/__error-test/${path}` });
     expect(res.statusCode).toBe(500);
-    expect(res.json()).toEqual({ error: `status ${path}` });
+    expect(res.json()).toEqual({ error: 'Internal server error' });
   });
 });

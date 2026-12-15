@@ -17,6 +17,7 @@ export class Record {
   readonly f: { [field: string]: FieldValue };
 
   private values = new Map<string, FieldValue>();
+  private originalValues = new Map<string, FieldValue>();
 
   constructor(
     private readonly ctx: DataContext,
@@ -78,10 +79,20 @@ export class Record {
     return out;
   }
 
+  _changedFields(): Set<string> {
+    if (this.id === null) return new Set(this.table.fields.map((field) => field.name));
+    return new Set(this.table.fields.filter((field) => !Object.is(this.values.get(field.name) ?? null, this.originalValues.get(field.name) ?? null)).map((field) => field.name));
+  }
+
+  _markClean(): void {
+    this.originalValues = new Map(this.table.fields.map((field) => [field.name, this.values.get(field.name) ?? null]));
+  }
+
   /** Load raw DB row into this record (internal). */
   _hydrate(row: { [column: string]: unknown }): this {
     for (const [k, v] of Object.entries(row)) {
       this.values.set(k, v as FieldValue);
+      if (!['id', 'createdAt', 'createdBy', 'modifiedAt', 'modifiedBy'].includes(k)) this.originalValues.set(k, v as FieldValue);
     }
     return this;
   }

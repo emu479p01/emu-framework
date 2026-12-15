@@ -66,7 +66,7 @@ export class Query implements Iterable<Record> {
   /** Case-insensitive free-text search across metadata-defined fields. */
   search(fields: string[], value: string): this {
     for (const field of fields) this.assertQueryable(field);
-    if (fields.length > 0 && value.trim()) this.anyLike = { fields: fields.map(storageField), value: `%${value.trim()}%` };
+    if (fields.length > 0 && value.trim()) this.anyLike = { fields: fields.map(storageField), value: `%${value.trim().replace(/[\\%_]/g, '\\$&')}%` };
     return this;
   }
 
@@ -77,8 +77,10 @@ export class Query implements Iterable<Record> {
   }
 
   limit(n: number, offset = 0): this {
-    this.limitN = n;
-    this.offsetN = offset;
+    // Negative or fractional values must never reach SQL: LIMIT -1 means "no limit" in SQLite.
+    const whole = (value: number) => (Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0);
+    this.limitN = whole(n);
+    this.offsetN = whole(offset);
     return this;
   }
 
@@ -102,10 +104,10 @@ export class Query implements Iterable<Record> {
           return `"${c.field}" IN (${arr.map(() => '?').join(', ')})`;
         }
         params.push(bind(c.value as FieldValue));
-        return `"${c.field}" ${c.op} ?`;
+        return c.op === 'LIKE' ? `"${c.field}" LIKE ? ESCAPE '\\'` : `"${c.field}" ${c.op} ?`;
       });
       if (this.anyLike) {
-        clauses.push(`(${this.anyLike.fields.map((field) => `CAST("${field}" AS TEXT) LIKE ? COLLATE NOCASE`).join(' OR ')})`);
+        clauses.push(`(${this.anyLike.fields.map((field) => `CAST("${field}" AS TEXT) LIKE ? ESCAPE '\\' COLLATE NOCASE`).join(' OR ')})`);
         params.push(...this.anyLike.fields.map(() => this.anyLike!.value));
       }
       sql += ` WHERE ${clauses.join(' AND ')}`;

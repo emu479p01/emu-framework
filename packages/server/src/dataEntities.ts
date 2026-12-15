@@ -1,3 +1,4 @@
+import { normalizeCellValue, safeCsvCell } from './importExport.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, extname, join } from 'node:path';
@@ -20,20 +21,19 @@ function fields(meta: TableMeta, names: string[]): string[] {
   const allowed = new Set(meta.fields.filter((field) => !field.encrypted).map((field) => field.name));
   return names.filter((name) => allowed.has(name));
 }
-function cell(value: ExcelJS.CellValue): unknown {
-  if (value instanceof Date) return value.toISOString();
-  if (value && typeof value === 'object') {
-    if ('result' in value) return value.result;
-    if ('text' in value) return value.text;
-    if ('richText' in value) return value.richText.map((part) => part.text).join('');
-  }
-  return value ?? null;
-}
-function worksheetRows(sheet: ExcelJS.Worksheet): ObjectRow[] {
-  const columns: string[] = []; sheet.getRow(1).eachCell((value) => columns.push(String(value.value ?? '').trim()));
+function worksheetRows(sheet: ExcelJS.Worksheet, meta: TableMeta): ObjectRow[] {
+  const columns: Array<{ name: string; index: number }> = []; sheet.getRow(1).eachCell((value, index) => {
+    const name = String(normalizeCellValue(value.value) ?? '').trim();
+    if (name) columns.push({ name, index });
+  });
   const rows: ObjectRow[] = [];
   for (let index = 2; index <= sheet.rowCount; index += 1) {
-    const output = Object.fromEntries(columns.map((column, offset) => [column, cell(sheet.getRow(index).getCell(offset + 1).value)]));
+    const output = Object.fromEntries(columns.map(({ name, index: offset }) => {
+      const value = normalizeCellValue(sheet.getRow(index).getCell(offset).value);
+      // Preserve date-only semantics before the preview is serialized to JSON.
+      if (value instanceof Date && meta.fields.some((field) => field.name === name && field.type === 'date')) return [name, value.toISOString().slice(0, 10)];
+      return [name, value];
+    }));
     if (Object.values(output).some((value) => value !== null && value !== '')) rows.push(output);
   }
   return rows;
@@ -41,14 +41,14 @@ function worksheetRows(sheet: ExcelJS.Worksheet): ObjectRow[] {
 function csvRows(data: Uint8Array): ObjectRow[] {
   return parseCsv(Buffer.from(data).toString('utf8').replace(/^﻿/, ''), { columns: true, skip_empty_lines: true, trim: true }) as ObjectRow[];
 }
-async function parseEntityFile(filename: string, buffer: Buffer, entity: DataEntityMeta): Promise<StagedEntity> {
+async function parseEntityFile(kernel: Kernel, filename: string, buffer: Buffer, entity: DataEntityMeta): Promise<StagedEntity> {
   const extension = extname(filename).toLowerCase();
   if (extension === '.xls') throw Object.assign(new Error('Legacy .xls files are not supported; use .xlsx'), { statusCode: 415 });
   if (extension === '.xlsx') {
     const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
     const root = workbook.getWorksheet('Header') ?? workbook.worksheets[0];
     if (!root) throw new Error('Workbook is missing the Header sheet');
-    return { entity: entity.name, root: worksheetRows(root), lines: Object.fromEntries((entity.lines ?? []).map((line) => [line.name, workbook.getWorksheet(line.name) ? worksheetRows(workbook.getWorksheet(line.name)!) : []])) };
+    return { entity: entity.name, root: worksheetRows(root, table(kernel, entity.rootTable)), lines: Object.fromEntries((entity.lines ?? []).map((line) => [line.name, workbook.getWorksheet(line.name) ? worksheetRows(workbook.getWorksheet(line.name)!, table(kernel, line.table)) : []])) };
   }
   if (extension !== '.zip') throw Object.assign(new Error('Data Entity imports accept .xlsx or manifest CSV .zip files'), { statusCode: 415 });
   const files = unzipSync(buffer); if (!files['manifest.json']) throw new Error('CSV package is missing manifest.json');
@@ -64,7 +64,9 @@ function coerce(meta: TableMeta, fieldName: string, raw: unknown): FieldValue {
   if (raw === null || raw === undefined || raw === '') return null;
   const field = meta.fields.find((candidate) => candidate.name === fieldName);
   if (!field) throw new ValidationError(`${meta.name}: unknown field '${fieldName}'`);
-  if (['int', 'real', 'enum', 'reference'].includes(field.type)) { const number = Number(raw); if (!Number.isFinite(number)) throw new ValidationError(`${meta.name}.${fieldName} expects a number`); return number; }
+  if (field.type === 'date' && raw instanceof Date) return raw.toISOString().slice(0, 10);
+  if (field.type === 'datetime' && raw instanceof Date) return raw.toISOString();
+  if (['int', 'real', 'enum', 'reference'].includes(field.type)) { if (typeof raw === 'string' && !raw.trim()) return null; const number = Number(raw); if (!Number.isFinite(number)) throw new ValidationError(`${meta.name}.${fieldName} expects a number`); return number; }
   if (field.type === 'boolean') return ['true', '1', 'yes'].includes(String(raw).toLowerCase()) ? 1 : 0;
   return String(raw);
 }
@@ -131,7 +133,7 @@ export function registerDataEntityRoutes(app: FastifyInstance, kernel: Kernel, d
     }
     if (request.query.format === 'csv') {
       const payload: Record<string, Uint8Array> = {}; const sources: Array<{ name: string; file: string }> = [];
-      const add = (name: string, rows: ObjectRow[], columns: string[]) => { const file = `${name}.csv`; sources.push({ name, file }); payload[file] = new TextEncoder().encode('﻿' + stringifyCsv(rows, { header: true, columns })); };
+      const add = (name: string, rows: ObjectRow[], columns: string[]) => { const file = `${name}.csv`; sources.push({ name, file }); payload[file] = new TextEncoder().encode('﻿' + stringifyCsv([columns.map(safeCsvCell), ...rows.map((row) => columns.map((column) => safeCsvCell(row[column])))])); };
       add('Header', headerRows, fields(rootMeta, entity.fields));
       for (const source of entity.lines ?? []) add(source.name, lineRows[source.name]!, [...entity.businessKey, ...fields(table(kernel, source.table), source.fields)]);
       payload['manifest.json'] = new TextEncoder().encode(JSON.stringify({ format: ENTITY_FORMAT, schemaVersion: 1, entity: entity.name, exportedAt: new Date().toISOString(), sources }, null, 2));
@@ -145,7 +147,7 @@ export function registerDataEntityRoutes(app: FastifyInstance, kernel: Kernel, d
   app.post<{ Params: { name: string } }>('/api/data-entities/:name/import/preview', async (request, reply) => {
     const entity = kernel.registry.getDataEntity(request.params.name); const ctx = deps.userCtx(request); assertPermission(ctx, entity, 'write');
     const file = await request.file({ limits: { fileSize: MAX_IMPORT_BYTES } }); if (!file) return reply.status(400).send({ error: 'No file uploaded' });
-    const staged = await parseEntityFile(file.filename, await file.toBuffer(), entity); const jobId = randomUUID(); const path = join(jobsPath(), `${jobId}.json`); await mkdir(dirname(path), { recursive: true }); await writeFile(path, JSON.stringify(staged));
+    const staged = await parseEntityFile(kernel, file.filename, await file.toBuffer(), entity); const jobId = randomUUID(); const path = join(jobsPath(), `${jobId}.json`); await mkdir(dirname(path), { recursive: true }); await writeFile(path, JSON.stringify(staged));
     insertJob(kernel, jobId, 'entity-import', entity.name, ctx.session.user, 'staged', path);
     return { previewId: jobId, entity: entity.name, documents: staged.root.length, sources: [{ name: 'Header', rows: staged.root.length }, ...(entity.lines ?? []).map((line) => ({ name: line.name, rows: staged.lines[line.name]?.length ?? 0 }))], sample: staged.root.slice(0, 10) };
   });
@@ -160,7 +162,7 @@ export function registerDataEntityRoutes(app: FastifyInstance, kernel: Kernel, d
       try { const result = importEntityDocument(kernel, ctx, entity, header, staged.lines); for (const key of Object.keys(total) as Array<keyof typeof total>) total[key] += result[key]; }
       catch (error) { failures.push({ document: index + 1, key: entity.businessKey.map((key) => `${key}=${String(header[key] ?? '')}`).join(','), error: error instanceof Error ? error.message : String(error) }); }
     });
-    let resultPath: string | null = null; if (failures.length) { resultPath = join(jobsPath(), `${request.body.previewId}-errors.csv`); await writeFile(resultPath, stringifyCsv(failures, { header: true })); }
+    let resultPath: string | null = null; if (failures.length) { resultPath = join(jobsPath(), `${request.body.previewId}-errors.csv`); await writeFile(resultPath, stringifyCsv(failures.map((failure) => ({ ...failure, key: safeCsvCell(failure.key), error: safeCsvCell(failure.error) })), { header: true })); }
     const summary = { ...total, failed: failures.length }; kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,resultPath=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed', resultPath, JSON.stringify(summary), request.body.previewId);
     return { jobId: request.body.previewId, ...summary, errorFile: resultPath ? `/api/data-entities/jobs/${request.body.previewId}/errors` : null };
   });
