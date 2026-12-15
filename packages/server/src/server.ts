@@ -49,7 +49,7 @@ import { registerFontRoutes } from './fontManager.js';
 import { registerSystemMaintenanceRoutes } from './systemMaintenance.js';
 import { registerAppDataManagementRoutes } from './appDataManagement.js';
 import { createIntegrationManager, registerIntegrationRoutes } from './integrationServices.js';
-import { registerUserSecurityRoutes } from './userSecurity.js';
+import { ensureAppAccessOriginTable, registerUserSecurityRoutes } from './userSecurity.js';
 import { registerViewRoutes } from './views.js';
 import { registerAiRoutes } from './aiApi.js';
 
@@ -75,12 +75,14 @@ const SECURE_COOKIES = process.env.NODE_ENV === 'production' || process.env.EMU_
 const PROTECTED_TABLES = new Set([
   'FW_User', 'FW_UserRole', 'FW_AppAccess', 'FW_Session', 'FW_WebArtifact', 'FW_NavigationItem', 'FW_Blob', 'FW_Attachment',
   'FW_Migration', 'FW_ViewToken', 'FW_ViewTokenScope', 'FW_DataJob', 'FW_ArchivePolicy',
-  'FW_LoginLock', 'FW_AccessRevocationAudit',
+  'FW_LoginLock', 'FW_AccessRevocationAudit', 'FW_AppAccessOrigin',
 ]);
 const SETUP_TTL_MS = 15 * 60 * 1000;
 const SETUP_MAX_FAILURES = 10;
 /** Sign-in requests per client IP per minute (in-memory, per process). */
 const LOGIN_IP_MAX_PER_MINUTE = 10;
+/** Sign-in requests per IP per minute when no trusted proxy is configured and the IP may be a shared proxy. */
+const LOGIN_IP_CEILING_PER_MINUTE = 300;
 
 /**
  * Parses EMU_TRUST_PROXY. Default (unset or "false") trusts no proxy, so X-Forwarded-For cannot
@@ -97,6 +99,13 @@ export function parseTrustProxy(raw: string | undefined): boolean | string[] | (
     return (_address: string, hop: number) => hop < hops;
   }
   return value.split(',').map((entry) => entry.trim()).filter(Boolean);
+}
+
+/** Parses a query value as a non-negative whole number: missing or non-numeric uses the default, then it is clamped to 0..max. */
+function wholeNumber(raw: unknown, fallback: number, max = Number.MAX_SAFE_INTEGER): number {
+  const value = raw === undefined || raw === null || raw === '' ? fallback : Math.floor(Number(raw));
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(Math.max(value, 0), max);
 }
 
 interface ListQuery {
@@ -358,14 +367,17 @@ function migrateFrameworkUserCustomization(kernel: Kernel): void {
 }
 
 /**
- * v1.4.4: removes Customize that v0.1.1.0 granted to non-admin users and that no administrator has
- * edited since (modifiedBy = 'migration'). Admin rows and rows an administrator touched are kept.
+ * Revokes Customize that the v0.1.1.0 migration granted to non-admin users. The grant's source is read
+ * from FW_AppAccessOrigin, not from FW_AppAccess.modifiedBy, because modifiedBy is rewritten whenever an
+ * administrator saves the user. Rows still marked modifiedBy = 'migration' are tagged first; rows whose
+ * origin was lost before v1.4.5 appear in the Customize review list instead. Admin rows are kept.
  * Each revoked grant is written to FW_AccessRevocationAudit so administrators can review it and
  * regrant it through Users & Security. Idempotent: the marker row prevents a second run.
+ * Runs as v1.4.4 (first install of the step) and again as v1.4.5 (revoke by origin on upgraded databases).
  */
-function revokeMigratedCustomize(kernel: Kernel): void {
-  const migration = 'v1.4.4-revoke-migrated-customize';
+function revokeMigratedCustomizeByOrigin(kernel: Kernel, migration: string): void {
   if (migrationApplied(kernel, migration)) return;
+  ensureAppAccessOriginTable(kernel.db);
   kernel.db.exec(`CREATE TABLE IF NOT EXISTS "FW_AccessRevocationAudit" (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     migration TEXT NOT NULL,
@@ -376,17 +388,26 @@ function revokeMigratedCustomize(kernel: Kernel): void {
   )`);
   const revoked: { username: string; appName: string }[] = [];
   kernel.db.transaction(() => {
+    // Untouched migration grants have never been saved by an administrator; record their origin now.
+    kernel.db.prepare(`
+      INSERT OR IGNORE INTO "FW_AppAccessOrigin" (userId, appName, source)
+      SELECT userId, appName, 'migration' FROM "FW_AppAccess" WHERE canCustomize = 1 AND modifiedBy = 'migration'
+    `).run();
     const targets = kernel.db.prepare(`
       SELECT a.id, a.userId, a.appName, u.username
-      FROM "FW_AppAccess" a JOIN "FW_User" u ON u.id = a.userId
-      WHERE a.canCustomize = 1 AND a.modifiedBy = 'migration'
+      FROM "FW_AppAccess" a
+      JOIN "FW_User" u ON u.id = a.userId
+      JOIN "FW_AppAccessOrigin" o ON o.userId = a.userId AND o.appName = a.appName AND o.source = 'migration'
+      WHERE a.canCustomize = 1
         AND NOT EXISTS (SELECT 1 FROM "FW_UserRole" r WHERE r.userId = a.userId AND r.role = 'FW_SystemAdminRole')
       ORDER BY u.username, a.appName
     `).all() as { id: number; userId: number; appName: string; username: string }[];
     const revoke = kernel.db.prepare(`UPDATE "FW_AppAccess" SET canCustomize=0, modifiedAt=CURRENT_TIMESTAMP, modifiedBy='migration' WHERE id=?`);
+    const clearOrigin = kernel.db.prepare('DELETE FROM "FW_AppAccessOrigin" WHERE userId=? AND appName=?');
     const audit = kernel.db.prepare(`INSERT INTO "FW_AccessRevocationAudit" (migration,userId,username,appName) VALUES (?,?,?,?)`);
     for (const target of targets) {
       revoke.run(target.id);
+      clearOrigin.run(target.userId, target.appName);
       audit.run(migration, target.userId, target.username, target.appName);
       revoked.push({ username: target.username, appName: target.appName });
     }
@@ -394,7 +415,7 @@ function revokeMigratedCustomize(kernel: Kernel): void {
   })();
   if (revoked.length) {
     const list = revoked.map((entry) => `${JSON.stringify(entry.username)} on ${JSON.stringify(entry.appName)}`).join(', ');
-    console.warn(`[Migration v1.4.4] Removed Customize granted by the v0.1.1.0 migration from ${revoked.length} grant(s): ${list}. Review them in Users & Security and regrant where needed.`);
+    console.warn(`[Migration ${migration.split('-')[0]}] Removed Customize granted by the v0.1.1.0 migration from ${revoked.length} grant(s): ${list}. Review them in Users & Security and regrant where needed.`);
   }
 }
 
@@ -423,7 +444,8 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
   migrateLegacyRoleTables(kernel);
   migrateRoleValuesToNames(kernel);
   migrateFrameworkUserCustomization(kernel);
-  revokeMigratedCustomize(kernel);
+  revokeMigratedCustomizeByOrigin(kernel, 'v1.4.4-revoke-migrated-customize');
+  revokeMigratedCustomizeByOrigin(kernel, 'v1.4.5-revoke-migrated-customize-by-origin');
   ensureLoginLockTable(kernel.db);
 
   const initialCtx = kernel.context();
@@ -455,7 +477,8 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
     console.log(`[Setup] Administrator setup required. One-time code: ${setupCode} (expires in 15 minutes)`);
   }
 
-  const app = Fastify({ logger: false, trustProxy: parseTrustProxy(process.env.EMU_TRUST_PROXY) });
+  const trustProxySetting = parseTrustProxy(process.env.EMU_TRUST_PROXY);
+  const app = Fastify({ logger: false, trustProxy: trustProxySetting });
   const integrations = createIntegrationManager(kernel, designerDbPath);
   app.register(cookie);
   app.register(multipart);
@@ -631,6 +654,11 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
     const status = typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599
       ? rawStatus
       : 500;
+    if (status === 500) {
+      // Internal error text can contain paths, SQL or other internals; keep it in the server log only.
+      console.error('[Server] Unhandled error:', err);
+      return reply.status(500).send({ error: 'Internal server error' });
+    }
     const message = 'message' in details ? String(details.message) : String(err);
     return reply.status(status).send({ error: message });
   });
@@ -688,12 +716,24 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
     }
   });
 
-  // Sign-in has its own per-IP limit. It is registered in a child scope so the limiter is loaded
+  // Sign-in has its own rate limit. It is registered in a child scope so the limiter is loaded
   // before the route is added; a global limit would throttle the whole app.
+  // With EMU_TRUST_PROXY set, req.ip is the real client, so the limit is per client IP. Without it,
+  // behind a reverse proxy req.ip is the proxy for everybody, so the tight limit is per IP+username
+  // and the per-IP limit is only a high ceiling that keeps many different users from sharing one budget.
+  const proxyTrusted = trustProxySetting !== false;
+  const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+  const overPairLimit = (key: string, now: number): boolean => {
+    if (loginAttempts.size > 10_000) for (const [entry, value] of loginAttempts) if (value.resetAt <= now) loginAttempts.delete(entry);
+    const current = loginAttempts.get(key);
+    if (!current || current.resetAt <= now) { loginAttempts.set(key, { count: 1, resetAt: now + 60_000 }); return false; }
+    current.count += 1;
+    return current.count > LOGIN_IP_MAX_PER_MINUTE;
+  };
   app.register(async (signInScope) => {
     await signInScope.register(rateLimit, { global: false });
     signInScope.post<{ Body: { username?: string; password?: string } }>('/api/login', {
-      config: { rateLimit: { max: LOGIN_IP_MAX_PER_MINUTE, timeWindow: '1 minute' } },
+      config: { rateLimit: { max: proxyTrusted ? LOGIN_IP_MAX_PER_MINUTE : LOGIN_IP_CEILING_PER_MINUTE, timeWindow: '1 minute' } },
     }, (req, reply) => {
       if (setupRequired) return reply.status(409).send({ error: 'Administrator setup is required' });
       const { username, password } = req.body ?? {};
@@ -702,22 +742,25 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
       const reject = () => reply.status(401).send({ error: 'Invalid credentials' });
       if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) return reject();
       const now = Date.now();
+      if (!proxyTrusted && overPairLimit(`${req.ip}|${loginLockKey(username)}`, now)) {
+        return reply.status(429).send({ statusCode: 429, error: 'Too Many Requests', message: 'Rate limit exceeded, retry in 1 minute' });
+      }
       const key = loginLockKey(username);
-      if (activeLoginLock(kernel.db, username, now)) {
+      if (activeLoginLock(kernel.db, username, now, req.ip)) {
         equalizeLoginTiming(password);
         console.warn(`[Auth] Sign-in refused: ${JSON.stringify(key)} is locked (client ${req.ip})`);
         return reject();
       }
       const token = login(systemCtx(), username, password);
       if (!token) {
-        const outcome = recordLoginFailure(kernel.db, username, now);
+        const outcome = recordLoginFailure(kernel.db, username, now, req.ip);
         console.warn(`[Auth] Failed sign-in for ${JSON.stringify(key)} (client ${req.ip})`);
         if (outcome.locked) {
           console.warn(`[Auth] ${JSON.stringify(key)} locked until ${outcome.lockedUntil} after ${LOGIN_MAX_FAILURES} failed sign-ins (client ${req.ip})`);
         }
         return reject();
       }
-      clearLoginFailures(kernel.db, username);
+      clearLoginFailures(kernel.db, username, req.ip);
       reply.setCookie(COOKIE_NAME, token, { path: '/', httpOnly: true, sameSite: 'lax', secure: SECURE_COOKIES });
       return { ok: true };
     });
@@ -1005,8 +1048,8 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
       const searchable = table.fields.filter((field) => !field.encrypted && (field.type === 'string' || field.type === 'int' || field.type === 'real')).map((field) => field.name);
       const q = buildFilteredQuery(ctx, table.name, query, coerce, searchable);
       const countQ = buildFilteredQuery(ctx, table.name, query, coerce, searchable);
-      const limit = Math.min(Number(req.query.limit ?? 50), 500);
-      const offset = Number(req.query.offset ?? 0);
+      const limit = wholeNumber(req.query.limit, 50, 500);
+      const offset = wholeNumber(req.query.offset, 0);
       q.limit(limit, offset);
       return { data: q.toArray().map((r) => publicRecord(table, r.toObject())), total: countQ.count() };
     },

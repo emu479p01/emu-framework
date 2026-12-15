@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Kernel } from '@emu/core';
-import { createSession, hashPassword, MIN_PASSWORD_LENGTH, verifyPassword, type AuthUser } from './auth.js';
+import { createSession, hashPassword, MIN_PASSWORD_LENGTH, unlockLogin, verifyPassword, type AuthUser } from './auth.js';
 
 interface AppGrantInput { appName?: string; canOpen?: boolean; canCustomize?: boolean }
 interface UserInput {
@@ -20,6 +20,23 @@ interface SecurityRouteDeps {
 }
 
 const USERNAME = /^[A-Za-z0-9._-]{3,60}$/;
+
+/** Where a Customize grant came from: the v0.1.1.0 migration, or an administrator. */
+export type CustomizeSource = 'migration' | 'admin';
+
+/**
+ * FW_AppAccessOrigin remembers the source of each Customize grant. FW_AppAccess.modifiedBy cannot do it:
+ * it is rewritten whenever an administrator saves the user, which used to hide migration grants from
+ * the v1.4.4 revocation.
+ */
+export function ensureAppAccessOriginTable(db: { exec(sql: string): unknown }): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS "FW_AppAccessOrigin" (
+    userId INTEGER NOT NULL,
+    appName TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (userId, appName)
+  )`);
+}
 
 export function registerUserSecurityRoutes(
   app: FastifyInstance,
@@ -69,6 +86,13 @@ export function registerUserSecurityRoutes(
       .map((row) => ({ appName: row.appName, canOpen: Boolean(row.canOpen), canCustomize: Boolean(row.canCustomize) })),
   });
   const replaceAssignments = (id: number, username: string, roles: string[], grants: ReturnType<typeof validateAssignments>['appAccess'], actor: string) => {
+    ensureAppAccessOriginTable(kernel.db);
+    // A Customize grant that stays on keeps the source it had; one that is newly granted is an administrator grant.
+    const sources = new Map((kernel.db.prepare('SELECT appName, source FROM "FW_AppAccessOrigin" WHERE userId=?').all(id) as { appName: string; source: string }[])
+      .map((row) => [row.appName, row.source]));
+    kernel.db.prepare('DELETE FROM "FW_AppAccessOrigin" WHERE userId=?').run(id);
+    const originInsert = kernel.db.prepare('INSERT INTO "FW_AppAccessOrigin" (userId, appName, source) VALUES (?,?,?)');
+    for (const grant of grants) if (grant.canCustomize) originInsert.run(id, grant.appName, sources.get(grant.appName) === 'migration' ? 'migration' : 'admin');
     kernel.db.prepare('DELETE FROM "FW_UserRole" WHERE userId=?').run(id);
     kernel.db.prepare('DELETE FROM "FW_AppAccess" WHERE userId=?').run(id);
     const roleInsert = kernel.db.prepare(`INSERT INTO "FW_UserRole" (createdAt,createdBy,modifiedAt,modifiedBy,userId,username,role) VALUES (CURRENT_TIMESTAMP,?,CURRENT_TIMESTAMP,?,?,?,?)`);
@@ -96,6 +120,34 @@ export function registerUserSecurityRoutes(
     deps.requireAdmin(req);
     const data = kernel.db.prepare('SELECT id, userId, username, appName, revokedAt FROM "FW_AccessRevocationAudit" ORDER BY username, appName').all();
     return { data };
+  });
+
+  /**
+   * Non-admin users who still hold Customize on an app, with where the grant came from
+   * ('migration', 'admin' or 'unknown' when the origin was lost before v1.4.5). For administrator review.
+   */
+  app.get('/api/system/security/customize-review', (req) => {
+    deps.requireAdmin(req);
+    ensureAppAccessOriginTable(kernel.db);
+    const data = kernel.db.prepare(`
+      SELECT u.id AS userId, u.username, a.appName, COALESCE(o.source, 'unknown') AS source, a.modifiedBy, a.modifiedAt
+      FROM "FW_AppAccess" a
+      JOIN "FW_User" u ON u.id = a.userId
+      LEFT JOIN "FW_AppAccessOrigin" o ON o.userId = a.userId AND o.appName = a.appName
+      WHERE a.canCustomize = 1
+        AND NOT EXISTS (SELECT 1 FROM "FW_UserRole" r WHERE r.userId = a.userId AND r.role = 'FW_SystemAdminRole')
+      ORDER BY u.username, a.appName
+    `).all();
+    return { data };
+  });
+
+  /** Clears the sign-in lock and failure counts for a user, from every client address. */
+  app.post<{ Params: { id: string } }>('/api/system/security/users/:id/unlock', (req) => {
+    deps.requireAdmin(req);
+    const user = kernel.db.prepare('SELECT username FROM "FW_User" WHERE id=?').get(Number(req.params.id)) as { username: string } | undefined;
+    if (!user) bad('User not found', 404);
+    unlockLogin(kernel.db, user!.username);
+    return { ok: true };
   });
 
   app.post<{ Body: UserInput }>('/api/system/security/users', (req, reply) => {
@@ -152,6 +204,8 @@ export function registerUserSecurityRoutes(
       kernel.db.prepare('DELETE FROM "FW_Session" WHERE username=?').run(userRow.username);
       kernel.db.prepare('DELETE FROM "FW_UserRole" WHERE userId=?').run(id);
       kernel.db.prepare('DELETE FROM "FW_AppAccess" WHERE userId=?').run(id);
+      ensureAppAccessOriginTable(kernel.db);
+      kernel.db.prepare('DELETE FROM "FW_AppAccessOrigin" WHERE userId=?').run(id);
       kernel.db.prepare('DELETE FROM "FW_User" WHERE id=?').run(id);
     })();
     return { ok: true };
