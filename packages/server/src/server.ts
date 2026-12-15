@@ -602,8 +602,11 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
       case 'int':
       case 'real':
       case 'enum':
-      case 'reference':
-        return Number(value);
+      case 'reference': {
+        const numeric = Number(value);
+        if (!value.trim() || !Number.isFinite(numeric)) throw new ValidationError(`${tableName}.${field} expects a number`);
+        return numeric;
+      }
       case 'boolean':
         return value === 'true' || value === '1' ? 1 : 0;
       default:

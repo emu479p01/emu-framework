@@ -15,7 +15,8 @@ const quote = (value: string) => `"${value.replaceAll('"', '""')}"`;
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
 
 function legacyFieldError(kernel: Kernel, field: FieldMeta, value: unknown): string | null {
-  if (value === null || value === undefined) return null;
+  if (field.mandatory && (value == null || value === '')) return 'is mandatory';
+  if (value == null) return null;
   if (field.type === 'date' && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:/.test(value)) return 'contains a timestamp instead of a date';
   if (field.maxLength !== undefined && typeof value === 'string' && value.length > field.maxLength) return `exceeds maxLength ${field.maxLength}`;
   if (field.type === 'int' && (typeof value !== 'number' || !Number.isInteger(value))) return 'is not an integer';
@@ -260,7 +261,8 @@ export function registerViewRoutes(app: FastifyInstance, kernel: Kernel, deps: V
     const violations: Array<{ table: string; id: number; field: string; issue: string }> = [];
     let count = 0;
     for (const table of kernel.registry.allTables()) {
-      const fields = table.fields.filter((field) => !field.encrypted && (field.maxLength !== undefined || ['date', 'int', 'real', 'enum', 'reference'].includes(field.type)));
+      if (table.name.startsWith('FW_')) continue;
+      const fields = table.fields.filter((field) => !field.encrypted && (field.mandatory || field.maxLength !== undefined || ['date', 'int', 'real', 'enum', 'reference'].includes(field.type)));
       if (!fields.length) continue;
       const columns = fields.map((field) => quote(storageField(field.name))).join(', ');
       const rows = kernel.db.prepare(`SELECT id, ${columns} FROM ${quote(table.name)} ORDER BY id`).iterate() as Iterable<Record<string, unknown> & { id: number }>;

@@ -68,7 +68,7 @@ interface ParsedFile {
   rows: { [column: string]: unknown }[];
 }
 
-function normalizeCellValue(v: ExcelJS.CellValue): unknown {
+export function normalizeCellValue(v: ExcelJS.CellValue): unknown {
   if (v === null || v === undefined) return null;
   if (v instanceof Date) return v;
   if (typeof v === 'object') {
@@ -96,7 +96,8 @@ async function parseXlsxFile(buffer: Buffer): Promise<ParsedFile> {
   if (!ws) return { columns: [], rows: [] };
   const columns: Array<{ name: string; index: number }> = [];
   ws.getRow(1).eachCell({ includeEmpty: false }, (cell, index) => {
-    columns.push({ name: String(cell.value ?? '').trim(), index });
+    const name = String(normalizeCellValue(cell.value) ?? '').trim();
+    if (name) columns.push({ name, index });
   });
   const rows: { [column: string]: unknown }[] = [];
   for (let i = 2; i <= ws.rowCount; i++) {
@@ -138,6 +139,7 @@ function coerceImportValue(table: TableMeta, fieldName: string, raw: unknown): F
     case 'real':
     case 'enum':
     case 'reference':
+      if (typeof raw === 'string' && !raw.trim()) return null;
       return Number(raw);
     case 'boolean': {
       const s = String(raw).trim().toLowerCase();

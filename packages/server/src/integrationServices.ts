@@ -2,7 +2,8 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
-import { Readable } from 'node:stream';
+import { Readable, pipeline } from 'node:stream';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import nodemailer from 'nodemailer';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { EmailSendInput, FunctionServices, HttpRequestInput, HttpResponseOutput, Kernel } from '@emu/core';
@@ -49,7 +50,7 @@ function ensureSettingsTable(kernel: Kernel): void {
 
 async function boundedBody(response: Response): Promise<string> {
   const declared = Number(response.headers.get('content-length') ?? 0);
-  if (declared > MAX_RESPONSE_BYTES) throw new Error(`HTTP response exceeds ${MAX_RESPONSE_BYTES} bytes`);
+  if (declared > MAX_RESPONSE_BYTES) { await response.body?.cancel(); throw new Error(`HTTP response exceeds ${MAX_RESPONSE_BYTES} bytes`); }
   if (!response.body) return '';
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -121,7 +122,7 @@ export function isBlockedAddress(address: string): boolean {
 }
 
 export type HostResolver = (hostname: string) => Promise<string[]>;
-export type HttpTransport = (url: URL, init: { method: string; headers: Headers; body?: string; signal: AbortSignal; address: string }) => Promise<Response>;
+export type HttpTransport = (url: URL, init: { method: string; headers: Headers; body?: string; signal: AbortSignal; address: string; addresses: string[] }) => Promise<Response>;
 
 const defaultResolver: HostResolver = async (hostname) => (await dnsLookup(hostname, { all: true })).map((entry) => entry.address);
 
@@ -135,8 +136,9 @@ const pinnedTransport: HttpTransport = (url, init) => new Promise((resolve, reje
     method: init.method,
     headers: requestHeaders,
     signal: init.signal,
+    autoSelectFamily: true,
     lookup: (_host, options, callback) => {
-      if ((options as { all?: boolean }).all) (callback as unknown as (error: null, list: { address: string; family: number }[]) => void)(null, [{ address: init.address, family }]);
+      if ((options as { all?: boolean }).all) (callback as unknown as (error: null, list: { address: string; family: number }[]) => void)(null, init.addresses.map((address) => ({ address, family: isIP(address) })));
       else callback(null, init.address, family);
     },
   }, (res) => {
@@ -145,7 +147,10 @@ const pinnedTransport: HttpTransport = (url, init) => new Promise((resolve, reje
       for (const [name, value] of Object.entries(res.headers)) for (const item of Array.isArray(value) ? value : value === undefined ? [] : [value]) headers.append(name, item);
       const status = res.statusCode ?? 502;
       if ([204, 205, 304].includes(status)) { res.resume(); resolve(new Response(null, { status, headers })); return; }
-      resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers }));
+      const encoding = headers.get('content-encoding')?.toLowerCase();
+      const decoder = encoding === 'gzip' ? createGunzip() : encoding === 'br' ? createBrotliDecompress() : encoding === 'deflate' ? createInflate() : null;
+      if (decoder) pipeline(res, decoder, (error) => { if (error) reject(error); });
+      resolve(new Response(Readable.toWeb(decoder ?? res) as ReadableStream<Uint8Array>, { status, headers }));
     } catch (error) {
       res.destroy();
       reject(error);
@@ -164,12 +169,12 @@ export function setHttpHooksForTest(next?: Partial<typeof hooks>): void {
 }
 
 /** Resolves the host once and returns the address to connect to, refusing hosts that are or resolve to non-public addresses. */
-async function publicAddress(url: URL): Promise<string> {
+async function publicAddresses(url: URL): Promise<string[]> {
   const host = url.hostname.replace(/^\[|\]$/g, '');
   const addresses = isIP(host) ? [host] : await hooks.resolve(host);
   if (addresses.length === 0) throw new Error(`Could not resolve ${host}`);
   if (addresses.some(isBlockedAddress)) throw new Error('Requests to private, loopback or link-local addresses are not allowed');
-  return addresses[0]!;
+  return addresses;
 }
 
 export async function httpRequest(input: HttpRequestInput): Promise<HttpResponseOutput> {
@@ -187,8 +192,8 @@ export async function httpRequest(input: HttpRequestInput): Promise<HttpResponse
   let method = String(input.method ?? (body === undefined ? 'GET' : 'POST')).toUpperCase();
   let response: Response;
   for (let hop = 0; ; hop += 1) {
-    const address = await publicAddress(url);
-    response = await hooks.transport(url, { method, headers, body, signal, address });
+    const addresses = await publicAddresses(url);
+    response = await hooks.transport(url, { method, headers, body, signal, address: addresses[0]!, addresses });
     const location = response.headers.get('location');
     if (![301, 302, 303, 307, 308].includes(response.status) || !location) break;
     await response.body?.cancel();

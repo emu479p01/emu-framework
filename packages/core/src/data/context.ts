@@ -172,11 +172,12 @@ export class DataContext {
     const table = rec.table;
     if (rec.id === null) throw new ValidationError(`${table.name}: cannot update unsaved record`);
     this.assertAllowed(table.name, 'update');
+    const originalAudit = this.db.prepare(`SELECT createdAt,createdBy FROM "${table.name}" WHERE id=?`).get(rec.id) as { createdAt: string | null; createdBy: string | null } | undefined;
+    if (!originalAudit) throw new ValidationError(`${table.name}: record ${rec.id} no longer exists`);
     this.validateWrite(table, rec);
     this.events.emit(table.name, 'onUpdating', rec, this);
 
-    const originalAudit = this.db.prepare(`SELECT createdAt,createdBy FROM "${table.name}" WHERE id=?`).get(rec.id) as { createdAt: string | null; createdBy: string | null } | undefined;
-    if (originalAudit) rec.set('createdAt', originalAudit.createdAt).set('createdBy', originalAudit.createdBy);
+    rec.set('createdAt', originalAudit.createdAt).set('createdBy', originalAudit.createdBy);
     rec.set('modifiedAt', new Date().toISOString()).set('modifiedBy', this.session.user);
     defaultUnsetBooleans(table, rec);
 
