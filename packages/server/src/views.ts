@@ -13,6 +13,16 @@ type QueryValue = string | number | boolean | null;
 const quote = (value: string) => `"${value.replaceAll('"', '""')}"`;
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
 
+function legacyFieldError(kernel: Kernel, field: FieldMeta, value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (field.maxLength !== undefined && typeof value === 'string' && value.length > field.maxLength) return `exceeds maxLength ${field.maxLength}`;
+  if (field.type === 'int' && (typeof value !== 'number' || !Number.isInteger(value))) return 'is not an integer';
+  if (['real', 'enum', 'reference'].includes(field.type) && (typeof value !== 'number' || !Number.isFinite(value))) return 'is not a finite number';
+  if (field.type === 'enum' && field.enumName && !kernel.registry.getEnum(field.enumName).values.some((entry) => entry.value === value)) return 'is not a valid enum value';
+  if (field.type === 'reference' && field.reference && !kernel.db.prepare(`SELECT 1 FROM "${field.reference.table}" WHERE id=?`).get(value)) return 'references a missing record';
+  return null;
+}
+
 function viewTables(view: ViewMeta): string[] {
   return [view.source.table, ...(view.joins ?? []).map((join) => join.table)];
 }
@@ -238,7 +248,24 @@ export function registerViewRoutes(app: FastifyInstance, kernel: Kernel, deps: V
     const data = kernel.db.prepare(`${compiled.sql} LIMIT ?`).all(...compiled.parameters, deps.csvMaxRows);
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header('Content-Disposition', `attachment; filename="${view.name}.csv"`);
-    return '\uFEFF' + stringify(data, { header: true, columns: compiled.schema.map((column) => ({ key: column.name, header: column.label })) });
+    const safe = data.map((row) => Object.fromEntries(Object.entries(row as Record<string, unknown>).map(([key, value]) => [key, typeof value === 'string' && /^[\s]*[=+\-@]/.test(value) ? `'${value}` : value])));
+    return '\uFEFF' + stringify(safe, { header: true, columns: compiled.schema.map((column) => ({ key: column.name, header: column.label })) });
+  });
+
+  app.get('/api/system/data-validation-report', (req) => {
+    deps.requireAdmin(req);
+    const violations: Array<{ table: string; id: number; field: string; value: unknown; issue: string }> = [];
+    for (const table of kernel.registry.allTables()) {
+      const fields = table.fields.filter((field) => !field.encrypted && (field.maxLength !== undefined || ['int', 'real', 'enum', 'reference'].includes(field.type)));
+      if (!fields.length) continue;
+      const rows = kernel.db.prepare(`SELECT id, ${fields.map((field) => `"${storageField(field.name)}"`).join(', ')} FROM "${table.name}"`).all() as Array<Record<string, unknown> & { id: number }>;
+      for (const row of rows) for (const field of fields) {
+        const value = row[storageField(field.name)];
+        const issue = legacyFieldError(kernel, field, value);
+        if (issue) violations.push({ table: table.name, id: row.id, field: field.name, value, issue });
+      }
+    }
+    return { count: violations.length, violations };
   });
 
   app.get<{ Params: { name: string } }>('/api/charts/:name', (req) => {

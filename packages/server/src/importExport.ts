@@ -28,7 +28,7 @@ export function buildFilteredQuery(
       const [field, operator = 'eq'] = key.slice('filter.'.length).split('.');
       const sqlOp = ({ eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=', contains: 'LIKE' } as const)[operator];
       if (!sqlOp) throw new Error(`Unsupported filter operator '${operator}'`);
-      q.where(field, sqlOp, operator === 'contains' ? `%${value}%` : coerce(tableName, field, value));
+      q.where(field, sqlOp, operator === 'contains' ? `%${value.replace(/[\\%_]/g, '\\$&')}%` : coerce(tableName, field, value));
     }
   }
   if (query.search) q.search(searchableFields, query.search);
@@ -58,6 +58,11 @@ function formatExportCell(kernel: Kernel, table: TableMeta, fieldName: string, v
   return value;
 }
 
+function safeCsvCell(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  return /^[\s]*[=+\-@]/.test(value) ? `'${value}` : value;
+}
+
 interface ParsedFile {
   columns: string[];
   rows: { [column: string]: unknown }[];
@@ -65,7 +70,7 @@ interface ParsedFile {
 
 function normalizeCellValue(v: ExcelJS.CellValue): unknown {
   if (v === null || v === undefined) return null;
-  if (v instanceof Date) return v.toISOString();
+  if (v instanceof Date) return v;
   if (typeof v === 'object') {
     if ('result' in v) return (v as { result: unknown }).result;
     if ('text' in v) return (v as { text: unknown }).text;
@@ -89,22 +94,22 @@ async function parseXlsxFile(buffer: Buffer): Promise<ParsedFile> {
   await wb.xlsx.load(buffer as unknown as ArrayBuffer);
   const ws = wb.worksheets[0];
   if (!ws) return { columns: [], rows: [] };
-  const columns: string[] = [];
-  ws.getRow(1).eachCell({ includeEmpty: false }, (cell) => {
-    columns.push(String(cell.value ?? '').trim());
+  const columns: Array<{ name: string; index: number }> = [];
+  ws.getRow(1).eachCell({ includeEmpty: false }, (cell, index) => {
+    columns.push({ name: String(cell.value ?? '').trim(), index });
   });
   const rows: { [column: string]: unknown }[] = [];
   for (let i = 2; i <= ws.rowCount; i++) {
     const row = ws.getRow(i);
     if (row.cellCount === 0) continue;
     const obj: { [column: string]: unknown } = {};
-    columns.forEach((col, idx) => {
-      obj[col] = normalizeCellValue(row.getCell(idx + 1).value);
+      columns.forEach(({ name, index }) => {
+      obj[name] = normalizeCellValue(row.getCell(index).value);
     });
     if (Object.values(obj).every((v) => v === null || v === undefined || v === '')) continue;
     rows.push(obj);
   }
-  return { columns, rows };
+  return { columns: columns.map(({ name }) => name), rows };
 }
 
 async function parseUploadedFile(filename: string, buffer: Buffer): Promise<ParsedFile> {
@@ -126,6 +131,8 @@ function coerceImportValue(table: TableMeta, fieldName: string, raw: unknown): F
   const field = table.fields.find((f) => f.name === fieldName);
   if (raw === undefined || raw === null || raw === '') return null;
   if (!field) return raw as FieldValue;
+  if (field.type === 'date' && raw instanceof Date) return raw.toISOString().slice(0, 10);
+  if (field.type === 'datetime' && raw instanceof Date) return raw.toISOString();
   switch (field.type) {
     case 'int':
     case 'real':
@@ -171,7 +178,7 @@ export function registerImportExportRoutes(app: FastifyInstance, kernel: Kernel,
         return reply.send(Buffer.from(buffer));
       }
 
-      const csv = stringifyCsvSync([headers, ...rows.map((row) => columns.map((c) => formatExportCell(kernel, table, c, row[c])))]);
+      const csv = stringifyCsvSync([headers, ...rows.map((row) => columns.map((c) => safeCsvCell(formatExportCell(kernel, table, c, row[c]))))]);
       reply.header('Content-Type', 'text/csv; charset=utf-8');
       reply.header('Content-Disposition', `attachment; filename="${table.name}.csv"`);
       return reply.send('﻿' + csv);
