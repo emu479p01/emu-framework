@@ -16,6 +16,22 @@ import { archiveStoragePath, attachmentStoragePath } from './storagePaths.js';
 const BACKUP_FORMAT = 'emuframework-backup';
 const BACKUP_SCHEMA_VERSION = 4;
 const MAX_BACKUP_BYTES = 512 * 1024 * 1024;
+/** Limits on what a backup may expand to. fflate holds every extracted entry in memory, so an oversized backup is refused before it can exhaust memory. */
+export interface BackupZipLimits { maxEntries: number; maxUncompressedBytes: number }
+export const BACKUP_ZIP_LIMITS: BackupZipLimits = { maxEntries: 100_000, maxUncompressedBytes: 2 * 1024 * 1024 * 1024 };
+export function unzipBackupEntries(buffer: Buffer, limits: BackupZipLimits = BACKUP_ZIP_LIMITS): Record<string, Uint8Array> {
+  let entries = 0; let declared = 0;
+  // The filter sees each entry's declared sizes before it is inflated, so an oversized entry is refused before any allocation.
+  const files = unzipSync(buffer, { filter(file) {
+    entries += 1; declared += file.originalSize;
+    if (entries > limits.maxEntries) throw new Error('Backup contains too many files');
+    if (declared > limits.maxUncompressedBytes) throw new Error('Backup expands beyond the uncompressed size limit');
+    return true;
+  } });
+  // A declared size can understate the real one, so count the extracted bytes too.
+  let extracted = 0; for (const data of Object.values(files)) { extracted += data.length; if (extracted > limits.maxUncompressedBytes) throw new Error('Backup expands beyond the uncompressed size limit'); }
+  return files;
+}
 const REPOSITORY = 'emu479p01/emu-framework';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
@@ -226,7 +242,7 @@ function catalogPathForBackup(): string { return join(archiveStoragePath(), 'cat
 
 async function validateArchive(buffer: Buffer): Promise<{ manifest: BackupManifest; files: Record<string, Uint8Array>; components: Exclude<BackupComponent, 'full'>[] }> {
   if (buffer.length > MAX_BACKUP_BYTES) throw new Error('Backup exceeds the 512 MB safety limit');
-  const files = unzipSync(buffer);
+  const files = unzipBackupEntries(buffer);
   for (const name of Object.keys(files)) if ((name !== 'manifest.json' && name !== 'data.db' && name !== 'designer.db' && !/^(?:fonts|files|archive)\/(?:[A-Za-z0-9._ -]+\/)*[A-Za-z0-9._ -]+$/.test(name)) || name.includes('..') || name.includes('\\')) throw new Error('Backup contains an unsafe file path');
   if (!files['manifest.json']) throw new Error('Backup is missing manifest.json');
   let manifest: BackupManifest;

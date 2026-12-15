@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
+import { copyFileSync, createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
 import { copyFile, mkdir, readdir, readFile, rename, stat, statfs, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -41,6 +41,22 @@ function entityOrThrow(kernel: Kernel, name: string): DataEntityMeta {
   const entity = kernel.registry.getDataEntity(name); if (!entity.archiveEligible) throw Object.assign(new Error(`Data Entity '${name}' is not eligible for archive`), { statusCode: 422 }); return entity;
 }
 function cutoff(ageDays: number): string { return new Date(Date.now() - ageDays * 86_400_000).toISOString(); }
+/** lastRunAt is written as ISO-8601 (1.4.5 on). Rows written earlier hold SQLite CURRENT_TIMESTAMP: UTC, "YYYY-MM-DD HH:MM:SS", no zone marker. */
+export function parseArchiveRunTime(value: unknown): Date | null {
+  if (value === null || value === undefined || value === '') return null;
+  const text = String(value).trim(); const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(text) ? `${text.replace(' ', 'T')}Z` : text;
+  const time = new Date(normalized); return Number.isNaN(time.getTime()) ? null : time;
+}
+/** True when a scheduled run is due at `now`: the policy's schedule, weekday and timezone, and no run yet today (local date). */
+export function archiveRunDue(policy: Record<string, unknown>, now: Date): boolean {
+  const timezone = String(policy.timezone || 'Asia/Bangkok');
+  const localDay = (time: Date) => new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(time);
+  const weekdays: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  const day = weekdays[new Intl.DateTimeFormat('en-US', { timeZone: timezone, weekday: 'short' }).format(now)];
+  const lastRun = parseArchiveRunTime(policy.lastRunAt); const lastDate = lastRun ? localDay(lastRun) : '';
+  return lastDate !== localDay(now) && (policy.schedule === 'daily' || (policy.schedule === 'weekly' && Number(policy.weekday) === day));
+}
+function markArchiveRun(kernel: Kernel, entityName: string): void { kernel.db.prepare('UPDATE "FW_ArchivePolicy" SET lastRunAt=? WHERE entityName=?').run(new Date().toISOString(), entityName); }
 function policyRow(kernel: Kernel, entityName: string): Record<string, unknown> | undefined { return kernel.db.prepare('SELECT * FROM "FW_ArchivePolicy" WHERE entityName=?').get(entityName) as Record<string, unknown> | undefined; }
 function insertJob(kernel: Kernel, jobId: string, entityName: string, user: string): void { const now = new Date().toISOString(); kernel.db.prepare(`INSERT INTO "FW_DataJob" (createdAt,createdBy,modifiedAt,modifiedBy,jobId,type,entityName,status,requestedBy) VALUES (?,?,?,?,?,'archive',?,'running',?)`).run(now,user,now,user,jobId,entityName,user); }
 function rawRecord(record: { get: (field: string) => unknown }, fields: string[]): Record<string, unknown> { return Object.fromEntries(fields.map((field) => [field, record.get(field)])); }
@@ -73,7 +89,8 @@ async function archiveBatch(kernel: Kernel, entity: DataEntityMeta, policy: Reco
       const key = Object.fromEntries(entity.businessKey.map((field) => [field, header.get(field)])); const keyText = JSON.stringify(key);
       try {
         kernel.assertArtifactWritable(entity.name); kernel.assertArtifactWritable(entity.rootTable);
-        if (catalog.prepare('SELECT 1 FROM documents WHERE entityName=? AND businessKey=?').get(entity.name, keyText)) throw new Error('Document is already archived');
+        // A restored document is live again, so only an archive that has not been restored blocks a new archive.
+        if (catalog.prepare('SELECT 1 FROM documents WHERE entityName=? AND businessKey=? AND restoredAt IS NULL').get(entity.name, keyText)) throw new Error('Document is already archived');
         const lines: Record<string, Record<string, unknown>[]> = {}; const parents = [{ table: entity.rootTable, id: header.id! }];
         for (const source of entity.lines ?? []) {
           const records = ctx.select(source.table).where(source.parentReference, '=', header.id!).toArray(); lines[source.name] = records.map((line) => ({ ...Object.fromEntries(entity.businessKey.map((field) => [field, header.get(field)])), ...rawRecord(line, source.fields), _archiveRecordId: line.id })); parents.push(...records.map((line) => ({ table: source.table, id: line.id! })));
@@ -84,19 +101,28 @@ async function archiveBatch(kernel: Kernel, entity: DataEntityMeta, policy: Reco
         if (policy.includeAttachments) payload.attachments = await attachmentPayload(kernel, parents, archiveId);
         const bytes = Buffer.from(JSON.stringify(payload)); const checksum = createHash('sha256').update(bytes).digest('hex'); const payloadRelative = `documents/${entity.name}/${archiveId}.json`; safeRelative(archiveStoragePath(), payloadRelative);
         const target = join(archiveStoragePath(), ...payloadRelative.split('/')); const temporary = `${target}.tmp`; await mkdir(dirname(target), { recursive: true }); await writeFile(temporary, bytes); await rename(temporary, target);
-        catalog.prepare('INSERT INTO documents (archiveId,entityName,businessKey,businessDate,payloadPath,checksum,bytes,createdAt,createdBy) VALUES (?,?,?,?,?,?,?,?,?)').run(archiveId, entity.name, keyText, String(payload.businessDate ?? ''), payloadRelative, checksum, bytes.length, new Date().toISOString(), actor);
-        // Catalog and immutable payload are durable before live deletion begins.
+        // Step 1 (above): the payload file exists, but no catalog row refers to it yet.
+        // Step 2: the live deletes and the catalog row run in one kernel transaction. The catalog row is the last statement,
+        // so it is written only after every data statement succeeded. If the transaction fails or the commit fails, the
+        // deletes roll back and the catalog row is removed again.
         const liveFiles = parents.flatMap((parent) => (kernel.db.prepare(`SELECT b.storageKey FROM "FW_Attachment" a JOIN "FW_Blob" b ON b.blobId=a.blobId WHERE a.parentTable=? AND a.parentId=?`).all(parent.table, parent.id) as Array<{ storageKey: string }>).map((item) => item.storageKey));
-        ctx.tts(() => {
-          ctx.guardWrite(() => kernel.assertArtifactWritable(entity.name));
-          for (const parent of parents) {
-            const attachmentRows = kernel.db.prepare('SELECT blobId FROM "FW_Attachment" WHERE parentTable=? AND parentId=?').all(parent.table, parent.id) as Array<{ blobId?: string }>;
-            kernel.db.prepare('DELETE FROM "FW_Attachment" WHERE parentTable=? AND parentId=?').run(parent.table, parent.id);
-            for (const attachment of attachmentRows) if (attachment.blobId) kernel.db.prepare('DELETE FROM "FW_Blob" WHERE blobId=? AND NOT EXISTS (SELECT 1 FROM "FW_Attachment" WHERE blobId=?)').run(attachment.blobId, attachment.blobId);
-          }
-          for (const source of entity.lines ?? []) for (const line of ctx.select(source.table).where(source.parentReference, '=', header.id!).toArray()) line.delete();
-          header.delete();
-        });
+        try {
+          ctx.tts(() => {
+            ctx.guardWrite(() => kernel.assertArtifactWritable(entity.name));
+            for (const parent of parents) {
+              const attachmentRows = kernel.db.prepare('SELECT blobId FROM "FW_Attachment" WHERE parentTable=? AND parentId=?').all(parent.table, parent.id) as Array<{ blobId?: string }>;
+              kernel.db.prepare('DELETE FROM "FW_Attachment" WHERE parentTable=? AND parentId=?').run(parent.table, parent.id);
+              for (const attachment of attachmentRows) if (attachment.blobId) kernel.db.prepare('DELETE FROM "FW_Blob" WHERE blobId=? AND NOT EXISTS (SELECT 1 FROM "FW_Attachment" WHERE blobId=?)').run(attachment.blobId, attachment.blobId);
+            }
+            for (const source of entity.lines ?? []) for (const line of ctx.select(source.table).where(source.parentReference, '=', header.id!).toArray()) line.delete();
+            header.delete();
+            catalog.prepare('INSERT INTO documents (archiveId,entityName,businessKey,businessDate,payloadPath,checksum,bytes,createdAt,createdBy) VALUES (?,?,?,?,?,?,?,?,?)').run(archiveId, entity.name, keyText, String(payload.businessDate ?? ''), payloadRelative, checksum, bytes.length, new Date().toISOString(), actor);
+          });
+        } catch (error) {
+          catalog.prepare('DELETE FROM documents WHERE archiveId=?').run(archiveId);
+          await unlink(target).catch(() => undefined);
+          throw error;
+        }
         for (const storageKey of liveFiles) { const liveRoot = attachmentStoragePath(); const path = resolve(liveRoot, ...storageKey.split('/')); if (path.startsWith(`${liveRoot}${sep}`)) await unlink(path).catch(() => undefined); }
         archived += 1;
       } catch (error) { failed.push({ key: keyText, error: error instanceof Error ? error.message : String(error) }); }
@@ -113,12 +139,9 @@ export function registerArchiveRoutes(app: FastifyInstance, kernel: Kernel, requ
     try {
       const policies = kernel.db.prepare('SELECT * FROM "FW_ArchivePolicy" WHERE enabled=1').all() as Record<string, unknown>[];
       for (const policy of policies) {
-        const timezone = String(policy.timezone || 'Asia/Bangkok'); const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year:'numeric',month:'2-digit',day:'2-digit',weekday:'short' }).formatToParts(new Date());
-        const localDate = `${parts.find((part)=>part.type==='year')?.value}-${parts.find((part)=>part.type==='month')?.value}-${parts.find((part)=>part.type==='day')?.value}`; const weekdays: Record<string,number>={Sun:0,Mon:1,Tue:2,Wed:3,Thu:4,Fri:5,Sat:6}; const day=weekdays[parts.find((part)=>part.type==='weekday')?.value ?? 'Sun'];
-        const lastDate = policy.lastRunAt ? new Intl.DateTimeFormat('en-CA',{timeZone:timezone,year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(String(policy.lastRunAt))) : '';
-        const due = lastDate !== localDate && (policy.schedule === 'daily' || (policy.schedule === 'weekly' && Number(policy.weekday) === day)); if (!due) continue;
+        if (!archiveRunDue(policy, new Date())) continue;
         const entity = kernel.registry.allDataEntities().find((candidate)=>candidate.name===policy.entityName && candidate.archiveEligible); if (!entity) continue; const actor='archive-scheduler'; const jobId=randomUUID(); insertJob(kernel,jobId,entity.name,actor);
-        try { const summary=await archiveBatch(kernel,entity,policy,actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed',JSON.stringify(summary),jobId); kernel.db.prepare('UPDATE "FW_ArchivePolicy" SET lastRunAt=CURRENT_TIMESTAMP WHERE entityName=?').run(entity.name); }
+        try { const summary=await archiveBatch(kernel,entity,policy,actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed',JSON.stringify(summary),jobId); markArchiveRun(kernel, entity.name); }
         catch(error){kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,error=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('failed',error instanceof Error?error.message:String(error),jobId);}
       }
     } finally { schedulerRunning = false; }
@@ -149,7 +172,7 @@ export function registerArchiveRoutes(app: FastifyInstance, kernel: Kernel, requ
   app.post<{ Params: { entity: string } }>('/api/system/archive/:entity/run', async (request, reply) => {
     const actor = requireAdmin(request); const entity = entityOrThrow(kernel, request.params.entity); const policy = policyRow(kernel, entity.name); if (!policy || !policy.enabled) return reply.status(409).send({ error: 'An enabled archive policy is required' });
     const jobId = randomUUID(); insertJob(kernel, jobId, entity.name, actor);
-    try { const summary = await archiveBatch(kernel, entity, policy, actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed', JSON.stringify(summary), jobId); kernel.db.prepare('UPDATE "FW_ArchivePolicy" SET lastRunAt=CURRENT_TIMESTAMP WHERE entityName=?').run(entity.name); return { jobId, ...summary }; }
+    try { const summary = await archiveBatch(kernel, entity, policy, actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed', JSON.stringify(summary), jobId); markArchiveRun(kernel, entity.name); return { jobId, ...summary }; }
     catch (error) { kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,error=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('failed', error instanceof Error ? error.message : String(error), jobId); throw error; }
   });
   app.get<{ Querystring: { entity?: string; q?: string; limit?: string } }>('/api/system/archive/documents', (request) => {
@@ -163,25 +186,37 @@ export function registerArchiveRoutes(app: FastifyInstance, kernel: Kernel, requ
   });
   app.post<{ Params: { archiveId: string } }>('/api/system/archive/documents/:archiveId/restore', async (request, reply) => {
     const actor = requireAdmin(request); const catalog = openCatalog(); try {
-      const document = catalog.prepare('SELECT * FROM documents WHERE archiveId=?').get(request.params.archiveId) as { entityName: string; businessKey: string; payloadPath: string; checksum: string } | undefined; if (!document) return reply.status(404).send({ error: 'Archived document was not found' });
+      const document = catalog.prepare('SELECT * FROM documents WHERE archiveId=?').get(request.params.archiveId) as { entityName: string; businessKey: string; payloadPath: string; checksum: string; restoredAt: string | null } | undefined; if (!document) return reply.status(404).send({ error: 'Archived document was not found' });
       const entity = entityOrThrow(kernel, document.entityName); const bytes = await readFile(join(archiveStoragePath(), safeRelative(archiveStoragePath(), document.payloadPath))); if (createHash('sha256').update(bytes).digest('hex') !== document.checksum) return reply.status(422).send({ error: 'Archived document checksum failed' }); const payload = JSON.parse(bytes.toString('utf8')) as ArchivePayload;
       const ctx = kernel.context({ user: actor }); let query = ctx.select(entity.rootTable); for (const key of entity.businessKey) query = query.where(key, '=', payload.header[key] as any); if (query.firstOnly()) return reply.status(409).send({ restored: false, skipped: true, reason: 'Business key already exists' });
-      const result = importEntityDocument(kernel, ctx, entity, payload.header, payload.lines);
-      const restoredRootQuery = ctx.select(entity.rootTable); for (const key of entity.businessKey) restoredRootQuery.where(key, '=', payload.header[key] as any); const restoredRoot = restoredRootQuery.firstOnly()!;
-      const idMap = new Map<string, number>([[`${entity.rootTable}:${String(payload.header._archiveRecordId)}`, restoredRoot.id!]]);
-      for (const source of entity.lines ?? []) for (const oldLine of payload.lines[source.name] ?? []) {
-        let lineQuery = ctx.select(source.table).where(source.parentReference, '=', restoredRoot.id!); for (const key of source.lineKeys) lineQuery = lineQuery.where(key, '=', oldLine[key] as any); const restoredLine = lineQuery.firstOnly(); if (restoredLine) idMap.set(`${source.table}:${String(oldLine._archiveRecordId)}`, restoredLine.id!);
+      // All-or-nothing: the data, the attachment rows and the catalog flag run in one kernel transaction. Blob files are copied
+      // to new live keys inside it and removed again if it fails. The catalog flag is the last statement and is reverted on failure.
+      const copied: string[] = []; const liveRoot = attachmentStoragePath();
+      try {
+        return ctx.tts(() => {
+          const result = importEntityDocument(kernel, ctx, entity, payload.header, payload.lines);
+          const restoredRootQuery = ctx.select(entity.rootTable); for (const key of entity.businessKey) restoredRootQuery.where(key, '=', payload.header[key] as any); const restoredRoot = restoredRootQuery.firstOnly()!;
+          const idMap = new Map<string, number>([[`${entity.rootTable}:${String(payload.header._archiveRecordId)}`, restoredRoot.id!]]);
+          for (const source of entity.lines ?? []) for (const oldLine of payload.lines[source.name] ?? []) {
+            let lineQuery = ctx.select(source.table).where(source.parentReference, '=', restoredRoot.id!); for (const key of source.lineKeys) lineQuery = lineQuery.where(key, '=', oldLine[key] as any); const restoredLine = lineQuery.firstOnly(); if (restoredLine) idMap.set(`${source.table}:${String(oldLine._archiveRecordId)}`, restoredLine.id!);
+          }
+          for (const old of payload.attachments ?? []) {
+            const parentId = idMap.get(`${String(old.parentTable)}:${String(old.parentId)}`); if (!parentId) continue;
+            const now = new Date().toISOString(); const attachmentId = randomUUID(); let blobId: string | null = null;
+            if (old.kind === 'file' && old.archivedBlob) {
+              const archiveBlob = join(archiveStoragePath(), safeRelative(archiveStoragePath(), String(old.archivedBlob))); const storageKey = `${attachmentId.slice(0,2)}/${randomUUID()}`; const target = resolve(liveRoot, ...storageKey.split('/')); mkdirSync(dirname(target), { recursive: true }); copyFileSync(archiveBlob, target); copied.push(target); blobId = randomUUID();
+              kernel.db.prepare(`INSERT INTO "FW_Blob" (createdAt,createdBy,modifiedAt,modifiedBy,blobId,storageKey,originalName,mimeType,bytes,sha256) VALUES (?,?,?,?,?,?,?,?,?,?)`).run(now,actor,now,actor,blobId,storageKey,String(old.originalName ?? old.name),String(old.mimeType),Number(old.bytes),String(old.sha256));
+            }
+            kernel.db.prepare(`INSERT INTO "FW_Attachment" (createdAt,createdBy,modifiedAt,modifiedBy,attachmentId,parentTable,parentId,kind,name,blobId,text,url) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(now,actor,now,actor,attachmentId,String(old.parentTable),parentId,String(old.kind),String(old.name),blobId,old.text ?? null,old.url ?? null);
+          }
+          catalog.prepare('UPDATE documents SET restoredAt=? WHERE archiveId=?').run(new Date().toISOString(), request.params.archiveId);
+          return { restored: true, skipped: false, attachments: payload.attachments?.length ?? 0, ...result };
+        });
+      } catch (error) {
+        await Promise.all(copied.map((path) => unlink(path).catch(() => undefined)));
+        catalog.prepare('UPDATE documents SET restoredAt=? WHERE archiveId=?').run(document.restoredAt, request.params.archiveId);
+        throw error;
       }
-      for (const old of payload.attachments ?? []) {
-        const parentId = idMap.get(`${String(old.parentTable)}:${String(old.parentId)}`); if (!parentId) continue;
-        const now = new Date().toISOString(); const attachmentId = randomUUID(); let blobId: string | null = null;
-        if (old.kind === 'file' && old.archivedBlob) {
-          const archiveBlob = join(archiveStoragePath(), safeRelative(archiveStoragePath(), String(old.archivedBlob))); const storageKey = `${attachmentId.slice(0,2)}/${randomUUID()}`; const liveRoot = attachmentStoragePath(); const target = resolve(liveRoot, ...storageKey.split('/')); await mkdir(dirname(target), { recursive: true }); await copyFile(archiveBlob, target); blobId = randomUUID();
-          kernel.db.prepare(`INSERT INTO "FW_Blob" (createdAt,createdBy,modifiedAt,modifiedBy,blobId,storageKey,originalName,mimeType,bytes,sha256) VALUES (?,?,?,?,?,?,?,?,?,?)`).run(now,actor,now,actor,blobId,storageKey,String(old.originalName ?? old.name),String(old.mimeType),Number(old.bytes),String(old.sha256));
-        }
-        kernel.db.prepare(`INSERT INTO "FW_Attachment" (createdAt,createdBy,modifiedAt,modifiedBy,attachmentId,parentTable,parentId,kind,name,blobId,text,url) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(now,actor,now,actor,attachmentId,String(old.parentTable),parentId,String(old.kind),String(old.name),blobId,old.text ?? null,old.url ?? null);
-      }
-      catalog.prepare('UPDATE documents SET restoredAt=? WHERE archiveId=?').run(new Date().toISOString(), request.params.archiveId); return { restored: true, skipped: false, attachments: payload.attachments?.length ?? 0, ...result };
     } finally { catalog.close(); }
   });
   app.get('/api/system/storage', async (request) => {
