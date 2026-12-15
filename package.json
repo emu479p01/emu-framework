@@ -1,6 +1,6 @@
 {
   "name": "emuframework",
-  "version": "1.4.4",
+  "version": "1.4.5",
   "private": true,
   "license": "MIT",
   "packageManager": "pnpm@11.25.0",

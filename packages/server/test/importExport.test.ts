@@ -1,3 +1,4 @@
+import ExcelJS from 'exceljs';
 import { describe, it, expect, beforeAll } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import type { Kernel } from '@emu/core';
@@ -179,5 +180,31 @@ describe('import/export', () => {
     expect(json.skipped).toBe(1);
     expect(json.failed).toHaveLength(1);
     expect(json.failed[0].row).toBe(2);
+  });
+  it('preserves gaps and date-only values in XLSX and reports legacy timestamps without rewriting them', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Orders');
+    ws.addRow(['salesId', null, 'custId', 'orderDate']);
+    const customer = await app.inject({ method: 'GET', url: '/api/data/ERP_CustTable?filter.accountNum=C001', headers: auth() });
+    ws.addRow(['SO-GAP', 'ignored', customer.json().data[0].id, new Date('2026-01-02T00:00:00Z')]);
+    const mapping = JSON.stringify({ salesId: 'salesId', custId: 'custId', orderDate: 'orderDate' });
+    const { boundary, body } = buildMultipart([{ name: 'mapping', value: mapping }, { name: 'mode', value: 'insert' }],
+      { name: 'file', filename: 'orders.xlsx', content: Buffer.from(await wb.xlsx.writeBuffer()), contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const res = await app.inject({ method: 'POST', url: '/api/data/ERP_SalesTable/import/commit', headers: { ...auth(), 'content-type': `multipart/form-data; boundary=${boundary}` }, payload: body });
+    expect(res.json().inserted, res.body).toBe(1);
+    const db = (app as unknown as { kernel: Kernel }).kernel.db;
+    const read = db.prepare("SELECT orderDate FROM ERP_SalesTable WHERE salesId='SO-GAP'");
+    expect(read.get()).toEqual({ orderDate: '2026-01-02' });
+    const stamp = '2026-01-02T00:00:00.000Z';
+    db.prepare("UPDATE ERP_SalesTable SET orderDate=? WHERE salesId='SO-GAP'").run(stamp);
+    const report = await app.inject({ method: 'GET', url: '/api/system/data-validation-report', headers: auth() });
+    expect(report.json().violations, report.body).toContainEqual(expect.objectContaining({ table: 'ERP_SalesTable', field: 'orderDate' }));
+    expect(read.get()).toEqual({ orderDate: stamp });
+  });
+
+  it('exports formula-like text as literal CSV data', async () => {
+    await app.inject({ method: 'POST', url: '/api/data/ERP_CustTable', headers: auth(), payload: { accountNum: 'CSV1', name: '=1+2' } });
+    const csv = await app.inject({ method: 'GET', url: '/api/data/ERP_CustTable/export', headers: auth() });
+    expect(csv.body).toContain("'=1+2");
   });
 });

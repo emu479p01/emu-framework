@@ -1,3 +1,6 @@
+import Fastify from 'fastify';
+import { allowAll } from '@emu/core';
+import { registerAttachmentRoutes } from '../src/attachments.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -38,5 +41,20 @@ describe('record attachments', () => {
     expect((await app.inject({method:'POST',url:`/api/attachments/ERP_CustTable/${customerId}/note`,headers:auth,payload:{text:'Call customer'}})).statusCode).toBe(201);
     expect((await app.inject({method:'POST',url:`/api/attachments/ERP_CustTable/${customerId}/url`,headers:auth,payload:{url:'https://example.test/doc'}})).statusCode).toBe(201);
     const upload=multipart('bad.svg','image/svg+xml',Buffer.from('<svg/>')); expect((await app.inject({method:'POST',url:`/api/attachments/ERP_CustTable/${customerId}/file`,headers:{...auth,'content-type':upload.contentType},payload:upload.body})).statusCode).toBe(415);
+  });
+
+  it('checks parent row scope for reads and writes', async () => {
+    const kernel = (app as FastifyInstance & { kernel: Kernel }).kernel;
+    const scoped = Fastify();
+    let allowed = 'OTHER';
+    const ctx = kernel.context({ user: 'scoped' }, { ...allowAll, rowScope: () => ({ field: 'accountNum', value: allowed }) });
+    registerAttachmentRoutes(scoped, kernel, { userCtx: () => ctx });
+    const url = `/api/attachments/ERP_CustTable/${customerId}`;
+    try {
+      expect((await scoped.inject({ method: 'GET', url })).statusCode).toBe(404);
+      expect((await scoped.inject({ method: 'POST', url: url + '/note', payload: { text: 'restricted' } })).statusCode).toBe(404);
+      allowed = 'ATT-1';
+      expect((await scoped.inject({ method: 'GET', url })).statusCode).toBe(200);
+    } finally { await scoped.close(); }
   });
 });

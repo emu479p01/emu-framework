@@ -1,3 +1,4 @@
+import ExcelJS from 'exceljs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -24,9 +25,16 @@ describe('document Data Entities and archive',()=>{
 
   it('exports Header/Line XLSX, stages it, and commits atomically per document',async()=>{
     const exported=await app.inject({method:'GET',url:'/api/data-entities/ERP_SalesOrderEntity/export?format=xlsx',headers:auth});expect(exported.statusCode).toBe(200);expect(exported.rawPayload.subarray(0,2).toString()).toBe('PK');
-    const multipart=upload('sales.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',exported.rawPayload);const preview=await app.inject({method:'POST',url:'/api/data-entities/ERP_SalesOrderEntity/import/preview',headers:{...auth,...multipart.headers},payload:multipart.payload});expect(preview.statusCode).toBe(200);expect(preview.json()).toMatchObject({documents:1,sources:[{name:'Header',rows:1},{name:'Lines',rows:1}]});
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(exported.rawPayload as unknown as ArrayBuffer);
+    const sheet = workbook.getWorksheet('Header')!;
+    const dateColumn = (sheet.getRow(1).values as unknown[]).indexOf('orderDate');
+    sheet.getRow(2).getCell(dateColumn).value = new Date('2020-01-01T00:00:00Z');
+    const multipart=upload('sales.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',Buffer.from(await workbook.xlsx.writeBuffer()));const preview=await app.inject({method:'POST',url:'/api/data-entities/ERP_SalesOrderEntity/import/preview',headers:{...auth,...multipart.headers},payload:multipart.payload});expect(preview.statusCode).toBe(200);expect(preview.json()).toMatchObject({documents:1,sources:[{name:'Header',rows:1},{name:'Lines',rows:1}]});
+    expect(preview.json().sample[0].orderDate).toBe('2020-01-01');
     const ctx=kernel.context();for(const line of ctx.select('ERP_SalesLine').toArray())line.delete();for(const sale of ctx.select('ERP_SalesTable').toArray())sale.delete();
     const committed=await app.inject({method:'POST',url:'/api/data-entities/ERP_SalesOrderEntity/import/commit',headers:auth,payload:{previewId:preview.json().previewId}});expect(committed.statusCode).toBe(200);expect(committed.json()).toMatchObject({inserted:1,linesInserted:1,failed:0});
+    expect(ctx.select('ERP_SalesTable').firstOnly()?.get('orderDate')).toBe('2020-01-01');
   });
 
   it('archives only an explicitly eligible entity and restores without overwrite',async()=>{
