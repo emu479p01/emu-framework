@@ -21,7 +21,7 @@ function fields(meta: TableMeta, names: string[]): string[] {
   return names.filter((name) => allowed.has(name));
 }
 function cell(value: ExcelJS.CellValue): unknown {
-  if (value instanceof Date) return value.toISOString();
+  if (value instanceof Date) return value;
   if (value && typeof value === 'object') {
     if ('result' in value) return value.result;
     if ('text' in value) return value.text;
@@ -30,10 +30,10 @@ function cell(value: ExcelJS.CellValue): unknown {
   return value ?? null;
 }
 function worksheetRows(sheet: ExcelJS.Worksheet): ObjectRow[] {
-  const columns: string[] = []; sheet.getRow(1).eachCell((value) => columns.push(String(value.value ?? '').trim()));
+  const columns: Array<{ name: string; index: number }> = []; sheet.getRow(1).eachCell((value, index) => columns.push({ name: String(value.value ?? '').trim(), index }));
   const rows: ObjectRow[] = [];
   for (let index = 2; index <= sheet.rowCount; index += 1) {
-    const output = Object.fromEntries(columns.map((column, offset) => [column, cell(sheet.getRow(index).getCell(offset + 1).value)]));
+    const output = Object.fromEntries(columns.map(({ name, index: offset }) => [name, cell(sheet.getRow(index).getCell(offset).value)]));
     if (Object.values(output).some((value) => value !== null && value !== '')) rows.push(output);
   }
   return rows;
@@ -64,6 +64,8 @@ function coerce(meta: TableMeta, fieldName: string, raw: unknown): FieldValue {
   if (raw === null || raw === undefined || raw === '') return null;
   const field = meta.fields.find((candidate) => candidate.name === fieldName);
   if (!field) throw new ValidationError(`${meta.name}: unknown field '${fieldName}'`);
+  if (field.type === 'date' && raw instanceof Date) return raw.toISOString().slice(0, 10);
+  if (field.type === 'datetime' && raw instanceof Date) return raw.toISOString();
   if (['int', 'real', 'enum', 'reference'].includes(field.type)) { const number = Number(raw); if (!Number.isFinite(number)) throw new ValidationError(`${meta.name}.${fieldName} expects a number`); return number; }
   if (field.type === 'boolean') return ['true', '1', 'yes'].includes(String(raw).toLowerCase()) ? 1 : 0;
   return String(raw);

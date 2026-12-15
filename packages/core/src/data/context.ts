@@ -107,7 +107,9 @@ export class DataContext {
   }
 
   private validateWrite(table: TableMeta, rec: Record): void {
+    const changed = rec._changedFields();
     for (const f of table.fields) {
+      if (!changed.has(f.name)) continue;
       const value = rec.get(f.name);
       if (f.mandatory && (rec.get(f.name) === null || rec.get(f.name) === '')) {
         throw new ValidationError(`${table.name}.${f.name} is mandatory`);
@@ -118,6 +120,18 @@ export class DataContext {
         }
         if ((f.type === 'string' || f.type === 'date' || f.type === 'datetime') && typeof value !== 'string') {
           throw new ValidationError(`${table.name}.${f.name} expects text; received ${typeof value}`);
+        }
+        if ((f.type === 'int' && !Number.isInteger(value)) || ((f.type === 'real' || f.type === 'enum' || f.type === 'reference') && !Number.isFinite(value))) {
+          throw new ValidationError(`${table.name}.${f.name} expects a valid ${f.type}`);
+        }
+        if (f.maxLength !== undefined && typeof value === 'string' && value.length > f.maxLength) {
+          throw new ValidationError(`${table.name}.${f.name} exceeds maximum length ${f.maxLength}`);
+        }
+        if (f.type === 'enum' && f.enumName && !this.registry.getEnum(f.enumName).values.some((entry) => entry.value === value)) {
+          throw new ValidationError(`${table.name}.${f.name} has an invalid enum value`);
+        }
+        if (f.type === 'reference' && f.reference && !this.db.prepare(`SELECT 1 FROM "${f.reference.table}" WHERE id=?`).get(value)) {
+          throw new ValidationError(`${table.name}.${f.name} references a missing record`);
         }
       }
     }
@@ -150,6 +164,7 @@ export class DataContext {
     rec.set('id', Number(info.lastInsertRowid));
 
     this.events.emit(table.name, 'onInserted', rec, this);
+    rec._markClean();
   }
 
   _update(rec: Record): void {
@@ -167,9 +182,11 @@ export class DataContext {
 
     const cols = ['modifiedAt', 'modifiedBy', ...table.fields.map((f) => f.name)];
     const sql = `UPDATE "${table.name}" SET ${cols.map((c) => `"${c}" = ?`).join(', ')} WHERE id = ?`;
-    this.db.prepare(sql).run(...cols.map((c) => this.storageValue(table, c, rec.get(c))), rec.id);
+    const result = this.db.prepare(sql).run(...cols.map((c) => this.storageValue(table, c, rec.get(c))), rec.id);
+    if (result.changes === 0) throw new ValidationError(`${table.name}: record ${rec.id} no longer exists`);
 
     this.events.emit(table.name, 'onUpdated', rec, this);
+    rec._markClean();
   }
 
   _delete(rec: Record): void {
