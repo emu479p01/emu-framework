@@ -136,7 +136,6 @@ const pinnedTransport: HttpTransport = (url, init) => new Promise((resolve, reje
     method: init.method,
     headers: requestHeaders,
     signal: init.signal,
-    autoSelectFamily: true,
     lookup: (_host, options, callback) => {
       if ((options as { all?: boolean }).all) (callback as unknown as (error: null, list: { address: string; family: number }[]) => void)(null, init.addresses.map((address) => ({ address, family: isIP(address) })));
       else callback(null, init.address, family);
