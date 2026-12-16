@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { MetadataRegistry } from './metadata/registry.js';
 import type { AnyMeta, AppManifest, TableMeta } from './metadata/types.js';
 import { LAYER_ORDER } from './metadata/types.js';
-import { syncSchema, type SyncResult } from './db/schemaSync.js';
+import { syncSchema, type SyncOptions, type SyncResult } from './db/schemaSync.js';
 import { ValidationError } from './data/hooks.js';
 import { DataEventCancelled, EventBus } from './data/events.js';
 import { HookRegistry } from './data/hooks.js';
@@ -130,7 +130,7 @@ export class Kernel {
         const errors = this.previewWebArtifacts(artifacts);
         if (errors.length) throw Object.assign(new Error('Deployment validation failed'), { statusCode: 422, errors });
         const applied = this.applyWebArtifacts(artifacts);
-        if (applied.length) throw Object.assign(new Error('Deployment apply failed'), { statusCode: 422, errors: applied });
+        if (applied.length) throw Object.assign(new Error(`Deployment apply failed: ${applied.map((item) => `${item.name}: ${item.error}`).join('; ')}`), { statusCode: 422, errors: applied });
         persist();
       })())();
     } catch (error) {
@@ -247,10 +247,10 @@ export class Kernel {
   }
 
   /** Sync data DB schema. */
-  sync(): SyncResult {
+  sync(options: SyncOptions = {}): SyncResult {
     let result!: SyncResult;
     this.db.transaction(() => {
-      result = syncSchema(this.db, this._registry);
+      result = syncSchema(this.db, this._registry, options);
       this.migrateEncryptedFields(undefined, this._registry.allTables());
     })();
     return result;
@@ -510,15 +510,19 @@ export class Kernel {
           if (table.name === 'FW_WebArtifact') continue;
           if (previous.get(table.name) === JSON.stringify(table)) continue;
           syncTableName = table.name;
-          const syncResult = syncSchema(this.db, final, { onlyTable: table.name });
+          const syncResult = syncSchema(this.db, final, { onlyTable: table.name, deferIndexDrops: errors.length > 0 });
           for (const indexError of syncResult.indexErrors) {
-            errors.push({ kind: 'table', name: indexError.table, error: `index ${indexError.name}: ${indexError.error}` });
+            const detail = { kind: 'table', name: indexError.table, error: `index ${indexError.name}: ${indexError.error}` };
+            errors.push(detail);
+            throw Object.assign(new Error(detail.error), { webArtifactError: detail });
           }
         }
         phase = 'encrypted-field-migration';
         this.migrateEncryptedFields(previousTables, final.allTables());
       })();
     } catch (err) {
+      const webArtifactError = (err as { webArtifactError?: WebArtifactError })?.webArtifactError;
+      if (webArtifactError) return [webArtifactError];
       errors.push({ kind: 'table', name: phase === 'table' ? syncTableName : 'encrypted-field-migration', error: err instanceof Error ? err.message : String(err) });
       return errors;
     }

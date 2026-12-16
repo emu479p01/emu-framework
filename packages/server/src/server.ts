@@ -429,7 +429,7 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
   kernel.registerNativeLogic(registerSystemHooks);
   const appDirs = [...(options.appDirs ?? [])];
   for (const dir of appDirs) kernel.loadAppFromDir(dir);
-  for (const result of [kernel.sync(), kernel.syncDesigner()]) {
+  for (const result of [kernel.sync({ deferIndexDrops: true }), kernel.syncDesigner()]) {
     for (const issue of result.indexErrors) console.warn(`[Schema sync] ${issue.table}.${issue.name}: ${issue.error}`);
   }
   migrateLegacyCoreTables(kernel);
@@ -443,7 +443,13 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
   migrateV014DesignerMetadata(kernel);
 
   // merge web-designer artifacts from designer.db into the registry
-  bootWebArtifacts(kernel);
+  const webArtifactErrors = bootWebArtifacts(kernel);
+  // Only remove stale managed indexes after every file and persisted web artifact
+  // has loaded. If any artifact failed to load, keep existing extension indexes.
+  if (webArtifactErrors.length === 0) {
+    const result = kernel.sync();
+    for (const issue of result.indexErrors) console.warn(`[Schema sync] ${issue.table}.${issue.name}: ${issue.error}`);
+  }
   migrateLegacyRoleTables(kernel);
   migrateRoleValuesToNames(kernel);
   migrateFrameworkUserCustomization(kernel);

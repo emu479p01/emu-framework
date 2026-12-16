@@ -49,6 +49,8 @@ export interface SyncResult {
 export interface SyncOptions {
   /** Only sync this specific table (e.g. FW_WebArtifact for designer.db). */
   onlyTable?: string;
+  /** Keep managed indexes absent from this registry until all artifact sources load. */
+  deferIndexDrops?: boolean;
 }
 
 /** An unset boolean is false: replace NULLs left by older writes, raw restores or new columns with 0. */
@@ -70,12 +72,12 @@ export function syncSchema(db: Database, registry: MetadataRegistry, options: Sy
   db.exec(`CREATE TABLE IF NOT EXISTS "FW_ManagedIndex" (tableName TEXT NOT NULL, indexName TEXT NOT NULL, definition TEXT NOT NULL, PRIMARY KEY (tableName, indexName))`);
   for (const table of registry.allTables()) {
     if (options.onlyTable && table.name !== options.onlyTable) continue;
-    syncTable(db, table, result);
+    syncTable(db, table, result, options.deferIndexDrops === true);
   }
   return result;
 }
 
-function syncTable(db: Database, table: TableMeta, result: SyncResult): void {
+function syncTable(db: Database, table: TableMeta, result: SyncResult, deferIndexDrops: boolean): void {
   const exists = db
     .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
     .get(table.name);
@@ -106,12 +108,12 @@ function syncTable(db: Database, table: TableMeta, result: SyncResult): void {
     backfillUnsetBooleans(db, table);
   }
 
-  syncIndexes(db, table, result);
+  syncIndexes(db, table, result, deferIndexDrops);
 }
 
 const quote = (identifier: string) => `"${identifier.replaceAll('"', '""')}"`;
 
-function syncIndexes(db: Database, table: TableMeta, result: SyncResult): void {
+function syncIndexes(db: Database, table: TableMeta, result: SyncResult, deferIndexDrops: boolean): void {
   const declared = new Set<string>();
   const managed = db.prepare('SELECT indexName, definition FROM "FW_ManagedIndex" WHERE tableName = ?')
     .all(table.name) as { indexName: string; definition: string }[];
@@ -147,6 +149,7 @@ function syncIndexes(db: Database, table: TableMeta, result: SyncResult): void {
     }
   }
 
+  if (deferIndexDrops) return;
   for (const { indexName, definition } of managed) {
     if (declared.has(indexName)) continue;
     try {
