@@ -14,16 +14,66 @@ type QueryValue = string | number | boolean | null;
 const quote = (value: string) => `"${value.replaceAll('"', '""')}"`;
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
 
-function legacyFieldError(kernel: Kernel, field: FieldMeta, value: unknown): string | null {
+function legacyFieldError(kernel: Kernel, registry: Kernel['registry'], field: FieldMeta, value: unknown): string | null {
   if (field.mandatory && (value == null || value === '')) return 'is mandatory';
   if (value == null) return null;
   if (field.type === 'date' && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:/.test(value)) return 'contains a timestamp instead of a date';
   if (field.maxLength !== undefined && typeof value === 'string' && value.length > field.maxLength) return `exceeds maxLength ${field.maxLength}`;
   if (field.type === 'int' && (typeof value !== 'number' || !Number.isInteger(value))) return 'is not an integer';
   if (['real', 'enum', 'reference'].includes(field.type) && (typeof value !== 'number' || !Number.isFinite(value))) return 'is not a finite number';
-  if (field.type === 'enum' && field.enumName && !kernel.registry.getEnum(field.enumName).values.some((entry) => entry.value === value)) return 'is not a valid enum value';
+  // Enums come from the registry the scan started with, so a reload mid-scan cannot change the rules half-way through.
+  if (field.type === 'enum' && field.enumName && !registry.getEnum(field.enumName).values.some((entry) => entry.value === value)) return 'is not a valid enum value';
   if (field.type === 'reference' && field.reference && !kernel.db.prepare(`SELECT 1 FROM "${field.reference.table}" WHERE id=?`).get(value)) return 'references a missing record';
   return null;
+}
+
+const VALIDATION_SCAN_TTL_MS = 5 * 60 * 1000;
+const VALIDATION_CHUNK_ROWS = 2000;
+const VALIDATION_STORED_LIMIT = 100_000;
+const VALIDATION_PAGE_SIZE = 500;
+
+interface ValidationViolation { table: string; id: number; field: string; issue: string }
+interface ValidationScan {
+  registry: Kernel['registry'];
+  scannedAt: string;
+  scanId: string;
+  completedAtMs: number;
+  /** Full number of violations found, even past the stored limit. */
+  count: number;
+  violations: ValidationViolation[];
+}
+
+/**
+ * Walks each table by primary key in small chunks. Each chunk is fully read before the next
+ * query, and the loop yields between chunks. No better-sqlite3 iterator stays open across an await,
+ * because that would make the connection busy for every other request.
+ */
+async function scanDataValidation(kernel: Kernel, registry: Kernel['registry']): Promise<ValidationScan> {
+  const scannedAtMs = Date.now();
+  const violations: ValidationViolation[] = [];
+  let count = 0;
+  for (const table of registry.allTables()) {
+    if (table.name.startsWith('FW_')) continue;
+    const fields = table.fields.filter((field) => !field.encrypted && (field.mandatory || field.maxLength !== undefined || ['date', 'int', 'real', 'enum', 'reference'].includes(field.type)));
+    if (!fields.length) continue;
+    const columns = fields.map((field) => quote(storageField(field.name))).join(', ');
+    const chunk = kernel.db.prepare(`SELECT id, ${columns} FROM ${quote(table.name)} WHERE id>? ORDER BY id LIMIT ?`);
+    let after = 0;
+    for (;;) {
+      const rows = chunk.all(after, VALIDATION_CHUNK_ROWS) as Array<Record<string, unknown> & { id: number }>;
+      if (!rows.length) break;
+      for (const row of rows) for (const field of fields) {
+        const issue = legacyFieldError(kernel, registry, field, row[storageField(field.name)]);
+        if (!issue) continue;
+        count += 1;
+        if (violations.length < VALIDATION_STORED_LIMIT) violations.push({ table: table.name, id: row.id, field: field.name, issue });
+      }
+      if (rows.length < VALIDATION_CHUNK_ROWS) break;
+      after = rows[rows.length - 1]!.id;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  return { registry, scannedAt: new Date(scannedAtMs).toISOString(), scanId: randomBytes(16).toString('hex'), completedAtMs: Date.now(), count, violations };
 }
 
 function viewTables(view: ViewMeta): string[] {
@@ -248,30 +298,90 @@ export function registerViewRoutes(app: FastifyInstance, kernel: Kernel, deps: V
     const query = queryOf(req);
     if ((query.format ?? 'csv').toLowerCase() !== 'csv') throw new ValidationError('Only CSV export is supported');
     const compiled = compile(kernel, view, query, auth.ctx?.policy.rowScope);
-    const data = kernel.db.prepare(`${compiled.sql} LIMIT ?`).all(...compiled.parameters, deps.csvMaxRows);
+    // One extra row tells a capped export apart from one that happens to be exactly the cap.
+    const probe = kernel.db.prepare(`${compiled.sql} LIMIT ?`).all(...compiled.parameters, deps.csvMaxRows + 1);
+    const truncated = probe.length > deps.csvMaxRows;
+    if (query.preflight === '1') return { truncated, cap: deps.csvMaxRows };
+    const data = truncated ? probe.slice(0, deps.csvMaxRows) : probe;
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header('Content-Disposition', `attachment; filename="${view.name}.csv"`);
+    if (truncated) reply.header('X-Emu-Export-Truncated', String(deps.csvMaxRows));
     const safe = data.map((row) => Object.fromEntries(Object.entries(row as Record<string, unknown>).map(([key, value]) => [key, safeCsvCell(value)])));
     return '\uFEFF' + stringify(safe, { header: true, columns: compiled.schema.map((column) => ({ key: column.name, header: safeCsvCell(column.label) })) });
   });
 
-  app.get<{ Querystring: { offset?: string } }>('/api/system/data-validation-report', (req) => {
+  // One shared scan per kernel: concurrent requests await the same run, the first page caches it for a bounded time,
+  // and later pages read that same cached list so their offsets stay valid.
+  let validationCache: ValidationScan | null = null;
+  let validationCacheGeneration = 0;
+  let validationCacheTimer: ReturnType<typeof setTimeout> | undefined;
+  let validationGeneration = 0;
+  let validationInFlight: { registry: Kernel['registry']; promise: Promise<ValidationScan>; refresh?: Promise<ValidationScan> } | null = null;
+  const dropValidationCache = () => {
+    validationCache = null;
+    clearTimeout(validationCacheTimer);
+    validationCacheTimer = undefined;
+  };
+  app.addHook('onClose', async () => { dropValidationCache(); });
+  const keepValidationCache = (scan: ValidationScan, generation: number) => {
+    dropValidationCache();
+    validationCache = scan;
+    validationCacheGeneration = generation;
+    // Free the list (it can hold 100,000 violations) even if nobody asks for the report again.
+    validationCacheTimer = setTimeout(() => { if (validationCache === scan) dropValidationCache(); }, VALIDATION_SCAN_TTL_MS);
+    validationCacheTimer.unref?.();
+  };
+  const startValidationScan = (registry: Kernel['registry']): Promise<ValidationScan> => {
+    const generation = ++validationGeneration;
+    const promise = scanDataValidation(kernel, registry).then((scan) => {
+      // A scan that finishes after a newer one started, or after the registry changed, must not replace the cache.
+      if (generation > validationCacheGeneration && scan.registry === kernel.registry) keepValidationCache(scan, generation);
+      return scan;
+    }).finally(() => {
+      if (validationInFlight?.promise === promise) validationInFlight = null;
+    });
+    validationInFlight = { registry, promise };
+    return promise;
+  };
+  const validationScan = (refresh: boolean, offset: number): Promise<ValidationScan> => {
+    const registry = kernel.registry;
+    // The cache is tied to one registry object; a new registry means the table set may differ.
+    if (validationCache && validationCache.registry !== registry) dropValidationCache();
+    if (validationInFlight && validationInFlight.registry !== registry) validationInFlight = null;
+    if (validationCache && Date.now() - validationCache.completedAtMs >= VALIDATION_SCAN_TTL_MS) dropValidationCache();
+    // Only the first page starts a scan. Later pages must read the list their offsets came from.
+    if (offset > 0) {
+      if (!validationCache) return Promise.reject(Object.assign(new Error('The data validation report has expired. Reload it from the first page.'), { statusCode: 409 }));
+      return Promise.resolve(validationCache);
+    }
+    if (validationCache && !refresh) return Promise.resolve(validationCache);
+    if (validationInFlight && !refresh) return validationInFlight.promise;
+    // A refresh that arrives during a running scan may have been asked after that scan read some rows, so it runs again once that scan ends.
+    if (validationInFlight) {
+      // All refresh requests queued during this scan can share the next one.
+      validationInFlight.refresh ??= validationInFlight.promise.catch(() => undefined).then(() => validationScan(true, 0));
+      return validationInFlight.refresh;
+    }
+    return startValidationScan(registry);
+  };
+
+  app.get<{ Querystring: { offset?: string; refresh?: string; scanId?: string } }>('/api/system/data-validation-report', async (req) => {
     deps.requireAdmin(req);
     const offset = Math.max(0, Math.trunc(Number(req.query.offset) || 0));
-    const violations: Array<{ table: string; id: number; field: string; issue: string }> = [];
-    let count = 0;
-    for (const table of kernel.registry.allTables()) {
-      if (table.name.startsWith('FW_')) continue;
-      const fields = table.fields.filter((field) => !field.encrypted && (field.mandatory || field.maxLength !== undefined || ['date', 'int', 'real', 'enum', 'reference'].includes(field.type)));
-      if (!fields.length) continue;
-      const columns = fields.map((field) => quote(storageField(field.name))).join(', ');
-      const rows = kernel.db.prepare(`SELECT id, ${columns} FROM ${quote(table.name)} ORDER BY id`).iterate() as Iterable<Record<string, unknown> & { id: number }>;
-      for (const row of rows) for (const field of fields) {
-        const issue = legacyFieldError(kernel, field, row[storageField(field.name)]);
-        if (issue && count++ >= offset && violations.length < 500) violations.push({ table: table.name, id: row.id, field: field.name, issue });
-      }
+    const scan = await validationScan(req.query.refresh === '1', offset);
+    if (offset > 0 && req.query.scanId && req.query.scanId !== scan.scanId) {
+      throw Object.assign(new Error('The report has changed. Reload it from the first page.'), { statusCode: 409 });
     }
-    return { count, violations, nextOffset: offset + violations.length < count ? offset + violations.length : null };
+    const violations = scan.violations.slice(offset, offset + VALIDATION_PAGE_SIZE);
+    const next = offset + violations.length;
+    return {
+      count: scan.count,
+      violations,
+      nextOffset: next < scan.violations.length ? next : null,
+      scanId: scan.scanId,
+      scannedAt: scan.scannedAt,
+      truncated: scan.count > scan.violations.length,
+    };
   });
 
   app.get<{ Params: { name: string } }>('/api/charts/:name', (req) => {

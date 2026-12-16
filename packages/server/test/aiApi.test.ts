@@ -37,6 +37,27 @@ describe('AI proposal REST API', () => {
     expect(managed.json().data.some((item: any) => item.id === id)).toBe(false);
   });
 
+  it('does not persist a proposed unique index when existing rows conflict', async () => {
+    const table = { kind:'table', name:'WEB_IndexRow', app:'web', model:'ClientCustom', layer:'CUS', fields:[{name:'code',type:'string'}] };
+    const created = await app.inject({method:'PUT', url:'/api/designer/artifacts/table/WEB_IndexRow', headers:admin, payload:table});
+    expect(created.statusCode, created.body).toBe(200);
+    const kernel = (app as FastifyInstance & {kernel: import('@emu/core').Kernel}).kernel;
+    for (let i=0; i<2; i++) kernel.context().newRecord(table.name).set('code','duplicate').insert();
+    const workspace = async () => (await app.inject({url:'/api/v1/ai/workspace?app=web',headers:{authorization}})).json();
+    const before = await workspace();
+    const artifact = {...table, indexes:[{name:'CodeIdx', fields:['code'], unique:true}]};
+    const proposal = await app.inject({method:'POST',url:'/api/v1/ai/proposals',headers:{authorization},payload:{
+      version:1,baseRevision:before.revision,source:'ai',description:'Constrain codes',
+      operations:[{op:'upsert',kind:table.kind,name:table.name,artifact}],
+    }});
+    expect(proposal.statusCode,proposal.body).toBe(201);
+    const res = await app.inject({method:'POST',url:`/api/designer/ai-proposals/${proposal.json().id}/approve`,headers:admin});
+    expect(res.statusCode,res.body).toBe(422);
+    expect(res.body).toContain('CodeIdx');
+    expect((await workspace()).revision).toEqual(before.revision);
+    expect(kernel.registry.getTable(table.name).indexes ?? []).toEqual([]);
+  });
+
   it('revokes tokens immediately', async () => {
     const list = (await app.inject({ method: 'GET', url: '/api/system/ai-tokens', headers: admin })).json();
     await app.inject({ method: 'POST', url: `/api/system/ai-tokens/${list.data[0].id}/revoke`, headers: admin });

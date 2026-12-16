@@ -1,4 +1,7 @@
 import { describe, it, expect } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Kernel, orderScriptsForExecution, type AnyMeta } from '../src/index.js';
 import { TESTAPP_CustTable, salesStatusEnum, TESTAPP_SalesTable, testManifest } from './helpers.js';
 
@@ -94,6 +97,60 @@ describe('Kernel.applyWebArtifacts', () => {
     // schema followed
     const ctx = kernel.context();
     ctx.newRecord('TESTAPP_CustTable').setMany({ accountNum: 'C1', name: 'X', webField: 'ok' }).insert();
+  });
+
+  it('rolls back runtime schema changes when a unique index cannot be created', () => {
+    const kernel = bootKernel();
+    const initial: AnyMeta = {
+      kind: 'table', name: 'WEB_IndexRow', app: 'web', model: 'ClientCustom', layer: 'CUS',
+      fields: [{ name: 'key', type: 'string' }], indexes: [{ name: 'KeyIdx', fields: ['key'] }],
+    };
+    expect(kernel.applyWebArtifacts([webManifest, initial])).toEqual([]);
+    const ctx = kernel.context();
+    ctx.newRecord('WEB_IndexRow').set('key', 'duplicate').insert();
+    ctx.newRecord('WEB_IndexRow').set('key', 'duplicate').insert();
+
+    const changed = { ...initial, fields: [...initial.fields, { name: 'later', type: 'string' }], indexes: [{ name: 'KeyIdx', fields: ['key'], unique: true }] } as AnyMeta;
+    let persisted = false;
+    let failure: unknown;
+    try { kernel.applyWebArtifactsAtomic([webManifest, changed], () => { persisted = true; }); } catch (error) { failure = error; }
+
+    expect(failure).toMatchObject({ statusCode: 422 });
+    expect((failure as Error).message).toMatch(/unique/i);
+    expect(persisted).toBe(false);
+    expect(kernel.registry.getTable('WEB_IndexRow').fields.map((field) => field.name)).toEqual(['key']);
+    expect((kernel.webArtifacts.find((artifact) => artifact.name === 'WEB_IndexRow') as any).indexes).toEqual([{ name: 'KeyIdx', fields: ['key'] }]);
+    expect((kernel.db.prepare('PRAGMA table_info("WEB_IndexRow")').all() as { name: string }[]).map((column) => column.name)).not.toContain('later');
+    expect((kernel.db.prepare('PRAGMA index_list("WEB_IndexRow")').all() as { name: string; unique: number }[]).find((index) => index.name === 'WEB_IndexRow_KeyIdx')?.unique).toBe(0);
+    expect(kernel.db.prepare('SELECT count(*) AS count FROM "WEB_IndexRow"').get()).toMatchObject({ count: 2 });
+  });
+
+  it('preserves file-backed extension indexes across the early boot sync', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'emu-extension-index-'));
+    const dbPath = join(dir, 'data.sqlite');
+    const designerPath = join(dir, 'designer.sqlite');
+    const baseManifest = { name: 'base', models: [{ name: 'Base', layer: 'SYS' as const }] };
+    const baseTable: AnyMeta = { kind: 'table', name: 'BASE_Row', app: 'base', model: 'Base', layer: 'SYS', fields: [{ name: 'key', type: 'string' }] };
+    const extensionManifest = { kind: 'app', name: 'ext', dependsOn: ['base'], models: [{ name: 'Custom', layer: 'CUS' }] } as unknown as AnyMeta;
+    const extension: AnyMeta = { kind: 'tableExtension', name: 'EXT_Custom_BASE_Row_Extension', app: 'ext', model: 'Custom', layer: 'CUS', table: 'BASE_Row', fields: [{ name: 'extra', type: 'string' }], indexes: [{ name: 'ExtraIdx', fields: ['extra'] }] } as AnyMeta;
+    try {
+      const first = new Kernel(dbPath, designerPath);
+      first.registerApp(baseManifest, [baseTable]);
+      expect(first.applyWebArtifacts([extensionManifest, extension])).toEqual([]);
+      first.sync();
+      first.close();
+
+      const restarted = new Kernel(dbPath, designerPath);
+      restarted.registerApp(baseManifest, [baseTable]);
+      restarted.sync({ deferIndexDrops: true });
+      expect(restarted.applyWebArtifacts([extensionManifest, extension])).toEqual([]);
+      const settled = restarted.sync();
+      expect(settled.indexErrors).toEqual([]);
+      expect(restarted.db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND name=?").get('BASE_Row_ExtraIdx')).toBeTruthy();
+      restarted.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('skips invalid artifacts with errors, keeps valid ones', () => {

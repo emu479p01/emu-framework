@@ -105,18 +105,37 @@ async function attachmentPayload(kernel: Kernel, parentPairs: Array<{ table: str
   void archiveId; return output;
 }
 
+/** The live rows and attachments of one document, used to detect edits made while it is being archived. */
+function documentFingerprint(kernel: Kernel, entity: DataEntityMeta, id: number): { value: string; lineIds: number[][] } {
+  const header = kernel.db.prepare(`SELECT * FROM "${entity.rootTable}" WHERE id=?`).get(id);
+  const lines = (entity.lines ?? []).map((source) => kernel.db.prepare(`SELECT * FROM "${source.table}" WHERE "${source.parentReference}"=? ORDER BY id`).all(id) as Array<{ id: number }>);
+  const lineIds = lines.map((rows) => rows.map((row) => row.id));
+  const parents = [{ table: entity.rootTable, ids: [id] }, ...(entity.lines ?? []).map((source, index) => ({ table: source.table, ids: lineIds[index]! }))];
+  const attachments = parents.flatMap((parent) => parent.ids.flatMap((parentId) => kernel.db.prepare('SELECT * FROM "FW_Attachment" WHERE parentTable=? AND parentId=? ORDER BY id').all(parent.table, parentId)));
+  return { value: JSON.stringify([header ?? null, lines, attachments]), lineIds };
+}
+class ChangedDuringArchive extends Error {
+  constructor() { super('Document changed during archive'); }
+}
+
 async function archiveBatch(kernel: Kernel, entity: DataEntityMeta, policy: Record<string, unknown>, actor: string): Promise<Record<string, unknown>> {
   kernel.assertArtifactWritable(entity.name); kernel.assertArtifactWritable(entity.rootTable);
   const dateField = String(policy.businessDateField); const limit = Math.max(1, Math.min(10_000, Number(policy.batchSize) || 100)); const ageDays = Math.max(0, Number(policy.ageDays) || 0);
   const ctx = kernel.context({ user: actor }); const candidates = ctx.select(entity.rootTable).where(dateField, '<=', cutoff(ageDays)).orderBy(dateField).limit(limit).toArray();
-  const catalog = openCatalog(); let archived = 0; const failed: Array<{ key: string; error: string }> = [];
+  const catalog = openCatalog(); let archived = 0; let skipped = 0; const failed: Array<{ key: string; error: string }> = [];
   try {
-    for (const header of candidates) {
+    for (const candidate of candidates) {
+      let header = candidate;
       const key = Object.fromEntries(entity.businessKey.map((field) => [field, header.get(field)])); const keyText = JSON.stringify(key);
       try {
         kernel.assertArtifactWritable(entity.name); kernel.assertArtifactWritable(entity.rootTable);
         // A restored document is live again, so only an archive that has not been restored blocks a new archive.
         if (catalog.prepare('SELECT 1 FROM documents WHERE entityName=? AND businessKey=? AND restoredAt IS NULL').get(entity.name, keyText)) throw new Error('Document is already archived');
+        // Earlier documents in this batch awaited file writes: read this one again, together with its fingerprint.
+        const current = ctx.select(entity.rootTable).where('id', '=', candidate.id!).where(dateField, '<=', cutoff(ageDays)).firstOnly();
+        if (!current || entity.businessKey.some(field => current.get(field) !== candidate.get(field))) throw new ChangedDuringArchive();
+        header = current;
+        const fingerprint = documentFingerprint(kernel, entity, header.id!);
         const lines: Record<string, Record<string, unknown>[]> = {}; const parents = [{ table: entity.rootTable, id: header.id! }];
         for (const source of entity.lines ?? []) {
           const records = ctx.select(source.table).where(source.parentReference, '=', header.id!).toArray(); lines[source.name] = records.map((line) => ({ ...Object.fromEntries(entity.businessKey.map((field) => [field, header.get(field)])), ...rawRecord(line, source.fields), _archiveRecordId: line.id })); parents.push(...records.map((line) => ({ table: source.table, id: line.id! })));
@@ -133,13 +152,15 @@ async function archiveBatch(kernel: Kernel, entity: DataEntityMeta, policy: Reco
         try {
           ctx.tts(() => {
             ctx.guardWrite(() => kernel.assertArtifactWritable(entity.name));
+            if (documentFingerprint(kernel, entity, header.id!).value !== fingerprint.value) throw new ChangedDuringArchive();
             for (const parent of parents) {
               const attachmentRows = kernel.db.prepare('SELECT blobId FROM "FW_Attachment" WHERE parentTable=? AND parentId=?').all(parent.table, parent.id) as Array<{ blobId?: string }>;
               kernel.db.prepare('DELETE FROM "FW_Attachment" WHERE parentTable=? AND parentId=?').run(parent.table, parent.id);
               for (const attachment of attachmentRows) if (attachment.blobId) kernel.db.prepare('DELETE FROM "FW_Blob" WHERE blobId=? AND NOT EXISTS (SELECT 1 FROM "FW_Attachment" WHERE blobId=?)').run(attachment.blobId, attachment.blobId);
             }
-            for (const source of entity.lines ?? []) for (const line of ctx.select(source.table).where(source.parentReference, '=', header.id!).toArray()) line.delete();
+            for (const [index, source] of (entity.lines ?? []).entries()) for (const lineId of fingerprint.lineIds[index]!) ctx.select(source.table).where('id', '=', lineId).firstOnly()?.delete();
             header.delete();
+            if (catalog.prepare('SELECT 1 FROM documents WHERE entityName=? AND businessKey=? AND restoredAt IS NULL').get(entity.name, keyText)) throw new Error('Document is already archived');
             catalog.prepare('INSERT INTO documents (archiveId,entityName,businessKey,businessDate,payloadPath,checksum,bytes,createdAt,createdBy) VALUES (?,?,?,?,?,?,?,?,?)').run(archiveId, entity.name, keyText, String(payload.businessDate ?? ''), payloadRelative, checksum, bytes.length, new Date().toISOString(), actor);
             finishCatalogChange(kernel, archiveId);
           });
@@ -153,29 +174,37 @@ async function archiveBatch(kernel: Kernel, entity: DataEntityMeta, policy: Reco
           if (kernel.db.prepare('SELECT 1 FROM FW_Blob WHERE storageKey=?').get(storageKey)) continue;
           const liveRoot = attachmentStoragePath(); const path = resolve(liveRoot, ...storageKey.split('/')); if (path.startsWith(`${liveRoot}${sep}`)) await unlink(path).catch(() => undefined); }
         archived += 1;
-      } catch (error) { failed.push({ key: keyText, error: error instanceof Error ? error.message : String(error) }); }
+      } catch (error) {
+        if (error instanceof ChangedDuringArchive) skipped += 1;
+        else failed.push({ key: keyText, error: error instanceof Error ? error.message : String(error) });
+      }
     }
   } finally { catalog.close(); }
-  return { considered: candidates.length, archived, failed: failed.length, errors: failed };
+  return { considered: candidates.length, archived, skipped, failed: failed.length, errors: failed };
 }
 
 export function registerArchiveRoutes(app: FastifyInstance, kernel: Kernel, requireAdmin: (request: FastifyRequest) => string): void {
   recoverArchiveCatalog(kernel);
   void mkdir(archiveStoragePath(), { recursive: true }).catch((error) => app.log.error(error, 'Archive storage initialization failed'));
+  // Jobs run inside this process, so one still marked running at startup was interrupted.
+  kernel.db.prepare(`UPDATE "FW_DataJob" SET status='failed',error='Interrupted by a server restart',modifiedAt=CURRENT_TIMESTAMP WHERE type='archive' AND status='running'`).run();
   let schedulerRunning = false;
+  const runningEntities = new Set<string>();
   const runScheduled = async () => {
     if (schedulerRunning) return; schedulerRunning = true;
     try {
       const policies = kernel.db.prepare('SELECT * FROM "FW_ArchivePolicy" WHERE enabled=1').all() as Record<string, unknown>[];
       for (const policy of policies) {
         if (!archiveRunDue(policy, new Date())) continue;
-        const entity = kernel.registry.allDataEntities().find((candidate)=>candidate.name===policy.entityName && candidate.archiveEligible); if (!entity) continue; const actor='archive-scheduler'; const jobId=randomUUID(); insertJob(kernel,jobId,entity.name,actor);
-        try { const summary=await archiveBatch(kernel,entity,policy,actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed',JSON.stringify(summary),jobId); markArchiveRun(kernel, entity.name); }
+        const entity = kernel.registry.allDataEntities().find((candidate)=>candidate.name===policy.entityName && candidate.archiveEligible); if (!entity || runningEntities.has(entity.name)) continue; runningEntities.add(entity.name); const actor='archive-scheduler'; const jobId=randomUUID();
+        try { insertJob(kernel,jobId,entity.name,actor); const summary=await archiveBatch(kernel,entity,policy,actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed',JSON.stringify(summary),jobId); markArchiveRun(kernel, entity.name); }
         catch(error){kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,error=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('failed',error instanceof Error?error.message:String(error),jobId);}
+        finally { runningEntities.delete(entity.name); }
       }
     } finally { schedulerRunning = false; }
   };
   const scheduler = setInterval(() => { void runScheduled(); }, 60 * 60_000); scheduler.unref();
+  app.addHook('onClose', async () => { clearInterval(scheduler); });
   app.get('/api/system/archive/policies', (request) => {
     const actor = requireAdmin(request);
     const policies = kernel.db.prepare('SELECT * FROM "FW_ArchivePolicy" ORDER BY entityName').all();
@@ -200,9 +229,12 @@ export function registerArchiveRoutes(app: FastifyInstance, kernel: Kernel, requ
   app.get<{ Params: { entity: string } }>('/api/system/archive/:entity/preview', (request) => { requireAdmin(request); const entity = entityOrThrow(kernel, request.params.entity); const policy = policyRow(kernel, entity.name); if (!policy) throw Object.assign(new Error('No archive policy exists for this entity'), { statusCode: 409 }); const dateField = String(policy.businessDateField); const row = kernel.db.prepare(`SELECT COUNT(*) count,MIN("${dateField}") oldest FROM "${entity.rootTable}" WHERE "${dateField}"<=?`).get(cutoff(Number(policy.ageDays))) as { count: number; oldest?: string }; return { entity: entity.name, eligible: row.count, oldest: row.oldest ?? null, cutoff: cutoff(Number(policy.ageDays)), batchSize: policy.batchSize }; });
   app.post<{ Params: { entity: string } }>('/api/system/archive/:entity/run', async (request, reply) => {
     const actor = requireAdmin(request); const entity = entityOrThrow(kernel, request.params.entity); const policy = policyRow(kernel, entity.name); if (!policy || !policy.enabled) return reply.status(409).send({ error: 'An enabled archive policy is required' });
-    const jobId = randomUUID(); insertJob(kernel, jobId, entity.name, actor);
-    try { const summary = await archiveBatch(kernel, entity, policy, actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed', JSON.stringify(summary), jobId); markArchiveRun(kernel, entity.name); return { jobId, ...summary }; }
+    if (runningEntities.has(entity.name)) return reply.status(409).send({ error: 'Archive already running for this entity' });
+    runningEntities.add(entity.name);
+    const jobId = randomUUID();
+    try { insertJob(kernel, jobId, entity.name, actor); const summary = await archiveBatch(kernel, entity, policy, actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed', JSON.stringify(summary), jobId); markArchiveRun(kernel, entity.name); return { jobId, ...summary }; }
     catch (error) { kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,error=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('failed', error instanceof Error ? error.message : String(error), jobId); throw error; }
+    finally { runningEntities.delete(entity.name); }
   });
   app.get<{ Querystring: { entity?: string; q?: string; limit?: string } }>('/api/system/archive/documents', (request) => {
     requireAdmin(request); const catalog = openCatalog(); try { const clauses: string[] = []; const params: unknown[] = []; if (request.query.entity) { clauses.push('entityName=?'); params.push(request.query.entity); } if (request.query.q) { clauses.push('businessKey LIKE ?'); params.push(`%${request.query.q}%`); } const limit = Math.max(1, Math.min(500, Number(request.query.limit) || 100)); return { items: catalog.prepare(`SELECT archiveId,entityName,businessKey,businessDate,bytes,createdAt,createdBy,restoredAt FROM documents ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''} ORDER BY createdAt DESC LIMIT ?`).all(...params, limit) }; } finally { catalog.close(); }

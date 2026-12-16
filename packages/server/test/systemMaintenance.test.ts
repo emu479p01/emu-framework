@@ -1,6 +1,7 @@
 import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { unzipSync, zipSync } from 'fflate';
+import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -76,11 +77,15 @@ describe('system maintenance', () => {
     try {
       await mkdir(join(filesRoot, 'ab'), { recursive: true }); await writeFile(join(filesRoot, 'ab', 'attachment.bin'), 'attachment-bytes');
       await mkdir(join(archiveRoot, 'documents'), { recursive: true }); await writeFile(join(archiveRoot, 'documents', 'payload.json'), '{"archived":true}');
+      // Already-compressed attachments keep their ZIP signatures verbatim inside the outer deflate stream.
+      const office = zipSync({ 'word/media/a.png': randomBytes(40_000), 'word/document.xml': randomBytes(40_000), 'word/media/b.png': randomBytes(40_000) }, { level: 0 });
+      await writeFile(join(filesRoot, 'ab', 'report.docx'), office); await writeFile(join(archiveRoot, 'documents', 'nested.zip'), office);
       const exported = await app.inject({ method: 'GET', url: '/api/system/backup/export', headers: auth });
       expect(exported.statusCode).toBe(200);
       const entries = unzipSync(exported.rawPayload);
       expect(Buffer.from(entries['files/ab/attachment.bin']).toString()).toBe('attachment-bytes');
       expect(Buffer.from(entries['archive/documents/payload.json']).toString()).toBe('{"archived":true}');
+      for (const name of ['files/ab/report.docx', 'archive/documents/nested.zip']) expect(Buffer.from(entries[name]).equals(Buffer.from(office))).toBe(true);
       const upload = multipart(exported.rawPayload);
       expect((await app.inject({ method: 'POST', url: '/api/system/backup/validate', headers: { ...auth, 'content-type': `multipart/form-data; boundary=${upload.boundary}` }, payload: upload.body })).statusCode).toBe(200);
     } finally {
@@ -113,12 +118,12 @@ describe('system maintenance', () => {
 
   it('reports the latest stable release without accepting a client-selected version', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
-      tag_name: '1.4.5', name: 'Stable', body: 'Release notes', html_url: 'https://example.test/release',
+      tag_name: '1.4.6', name: 'Stable', body: 'Release notes', html_url: 'https://example.test/release',
       published_at: '2026-07-12T00:00:00Z', draft: false, prerelease: false,
     }), { status: 200, headers: { 'content-type': 'application/json' } }));
     const response = await app.inject({ method: 'GET', url: '/api/system/update/latest', headers: auth });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ currentVersion: '1.4.5', latestVersion: '1.4.5', updateAvailable: false });
+    expect(response.json()).toMatchObject({ currentVersion: '1.4.6', latestVersion: '1.4.6', updateAvailable: false });
   });
 
   it('rejects release tags that are not exactly X.Y.Z', async () => {
