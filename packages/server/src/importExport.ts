@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import ExcelJS from 'exceljs';
 import { parse as parseCsvSync } from 'csv-parse/sync';
 import { stringify as stringifyCsvSync } from 'csv-stringify/sync';
+import { validateXlsxZip } from './zipLimits.js';
 import { ENCRYPTED_FIELD_MASK, SecurityError, type DataContext, type FieldValue, type Kernel, type TableMeta } from '@emu/core';
 
 /** Rows beyond this are silently truncated on export — a safety cap, not an expected ceiling. */
@@ -60,7 +61,14 @@ function formatExportCell(kernel: Kernel, table: TableMeta, fieldName: string, v
 
 export function safeCsvCell<T>(value: T): T | string {
   if (typeof value !== 'string') return value;
-  return /^[\s]*[=+\-@]/.test(value) ? `'${value}` : value;
+  return /^[\s]*[=+\-@']/.test(value) ? `'${value}` : value;
+}
+
+/** Legacy packages lack cellEscape; an apostrophe before a formula is ambiguous and is removed for compatibility. */
+export function unescapeCsvCell(value: unknown, escapeFlag?: string): unknown {
+  if (typeof value !== 'string' || !value.startsWith("'")) return value;
+  const rest = value.slice(1);
+  return escapeFlag === 'apostrophe-v1' ? (rest.startsWith("'") || /^\s*[=+\-@]/.test(rest) ? rest : value) : (/^\s*[=+\-@]/.test(rest) ? rest : value);
 }
 
 interface ParsedFile {
@@ -82,16 +90,17 @@ export function normalizeCellValue(v: ExcelJS.CellValue): unknown {
 function parseCsvFile(buffer: Buffer): ParsedFile {
   const text = buffer.toString('utf8').replace(/^﻿/, '');
   if (!text.trim()) return { columns: [], rows: [] };
-  const records = parseCsvSync(text, { columns: true, skip_empty_lines: true, trim: true }) as {
-    [column: string]: string;
-  }[];
+  let records: { [column: string]: string }[];
+  try { records = parseCsvSync(text, { columns: true, skip_empty_lines: true, trim: true }) as { [column: string]: string }[]; }
+  catch (error) { if (error && typeof error === 'object' && 'code' in error) throw Object.assign(error, { statusCode: 422 }); throw error; }
   const columns = records.length > 0 ? Object.keys(records[0]) : [];
   return { columns, rows: records };
 }
 
 async function parseXlsxFile(buffer: Buffer): Promise<ParsedFile> {
+  validateXlsxZip(buffer, 512 * 1024 * 1024);
   const wb = new ExcelJS.Workbook();
-  await wb.xlsx.load(buffer as unknown as ArrayBuffer);
+  try { await wb.xlsx.load(buffer as unknown as ArrayBuffer); } catch { throw Object.assign(new Error('Not a valid .xlsx workbook'), { statusCode: 400 }); }
   const ws = wb.worksheets[0];
   if (!ws) return { columns: [], rows: [] };
   const columns: Array<{ name: string; index: number }> = [];
@@ -132,6 +141,12 @@ function coerceImportValue(table: TableMeta, fieldName: string, raw: unknown): F
   const field = table.fields.find((f) => f.name === fieldName);
   if (raw === undefined || raw === null || raw === '') return null;
   if (!field) return raw as FieldValue;
+  if (raw instanceof Date) {
+    if (field.type === 'string' || !['date', 'datetime'].includes(field.type)) {
+      if (field.type === 'string') return raw.getUTCHours() === 0 && raw.getUTCMinutes() === 0 && raw.getUTCSeconds() === 0 && raw.getUTCMilliseconds() === 0 ? raw.toISOString().slice(0, 10) : raw.toISOString();
+      throw Object.assign(new Error(`${table.name}.${fieldName} expects a number, got a date`), { statusCode: 422 });
+    }
+  }
   if (field.type === 'date' && raw instanceof Date) return raw.toISOString().slice(0, 10);
   if (field.type === 'datetime' && raw instanceof Date) return raw.toISOString();
   switch (field.type) {
@@ -155,14 +170,16 @@ export function registerImportExportRoutes(app: FastifyInstance, kernel: Kernel,
 
   // ---- export ----
 
-  app.get<{ Params: { table: string }; Querystring: { format?: string; sort?: string; [key: string]: string | undefined } }>(
+  app.get<{ Params: { table: string }; Querystring: { format?: string; sort?: string; preflight?: string; [key: string]: string | undefined } }>(
     '/api/data/:table/export',
     async (req, reply) => {
       const table = dataTable(req.params.table, req);
       const ctx = userCtx(req);
       const q = buildFilteredQuery(ctx, table.name, req.query, coerce, table.fields.filter((field) => !field.encrypted).map((field) => field.name));
-      q.limit(EXPORT_ROW_CAP);
-      const rows = q.toArray().map((r) => r.toObject());
+      q.limit(EXPORT_ROW_CAP + 1);
+      const found = q.toArray(); const truncated = found.length > EXPORT_ROW_CAP; const rows = found.slice(0, EXPORT_ROW_CAP).map((r) => r.toObject());
+      if (req.query.preflight === '1') return { truncated, cap: EXPORT_ROW_CAP };
+      if (truncated) reply.header('X-Emu-Export-Truncated', String(EXPORT_ROW_CAP));
       const columns = ['id', ...table.fields.map((f) => f.name)];
       const headers = ['ID', ...table.fields.map((f) => f.label ?? f.name)];
       const format = req.query.format === 'xlsx' ? 'xlsx' : 'csv';

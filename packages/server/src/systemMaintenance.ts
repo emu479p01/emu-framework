@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { strFromU8, unzipSync, zipSync, Zip, ZipDeflate } from 'fflate';
+import { unzipWithLimits } from './zipLimits.js';
 import DatabaseCtor from 'better-sqlite3';
 import { CORE_VERSION, type Kernel } from '@emu/core';
 import { fontCachePath } from './fontManager.js';
@@ -20,21 +21,8 @@ const MAX_BACKUP_BYTES = 512 * 1024 * 1024;
 export interface BackupZipLimits { maxEntries: number; maxUncompressedBytes: number }
 export const BACKUP_ZIP_LIMITS: BackupZipLimits = { maxEntries: 100_000, maxUncompressedBytes: 2 * 1024 * 1024 * 1024 };
 export function unzipBackupEntries(buffer: Buffer, limits: BackupZipLimits = BACKUP_ZIP_LIMITS): Record<string, Uint8Array> {
-  const names = new Set<string>();
-  let entries = 0; let declared = 0;
-  // The filter sees each entry's declared sizes before it is inflated, so an oversized entry is refused before any allocation.
-  const files = unzipSync(buffer, { filter(file) {
-    if (names.has(file.name)) throw new Error('Duplicate backup entry');
-    names.add(file.name);
-    if (file.compression === 0 && file.size !== file.originalSize) throw new Error('Invalid stored backup size');
-    entries += 1; declared += file.originalSize;
-    if (entries > limits.maxEntries) throw new Error('Backup contains too many files');
-    if (declared > limits.maxUncompressedBytes) throw new Error('Backup expands beyond the uncompressed size limit');
-    return true;
-  } });
-  // A declared size can understate the real one, so count the extracted bytes too.
-  let extracted = 0; for (const data of Object.values(files)) { extracted += data.length; if (extracted > limits.maxUncompressedBytes) throw new Error('Backup expands beyond the uncompressed size limit'); }
-  return files;
+  try { return unzipWithLimits(buffer, { maxEntries: limits.maxEntries, maxEntryBytes: limits.maxUncompressedBytes, maxTotalBytes: limits.maxUncompressedBytes }); }
+  catch (error) { if (error instanceof Error && error.message === 'ZIP contains too many files') error.message = 'Backup contains too many files'; if (error instanceof Error && error.message === 'ZIP expands beyond the uncompressed size limit') error.message = 'Backup expands beyond the uncompressed size limit'; throw error; }
 }
 const REPOSITORY = 'emu479p01/emu-framework';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');

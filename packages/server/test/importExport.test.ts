@@ -5,6 +5,7 @@ import type { Kernel } from '@emu/core';
 import { buildServer } from '../src/server.js';
 import { applyErpSample } from './fixtures/erpSample.js';
 import { completeTestSetup, TEST_SETUP_CODE } from './setupHelper.js';
+import { safeCsvCell, unescapeCsvCell } from '../src/importExport.js';
 
 /** Builds a minimal multipart/form-data body for fastify's inject() (no external deps). */
 function buildMultipart(fields: { name: string; value: string }[], file?: { name: string; filename: string; content: Buffer; contentType: string }) {
@@ -29,6 +30,11 @@ function buildMultipart(fields: { name: string; value: string }[], file?: { name
 }
 
 describe('import/export', () => {
+  it('round-trips apostrophe escaped CSV cells with legacy package compatibility', () => {
+    for (const value of ['=1+2', '-5', "'quoted"]) expect(unescapeCsvCell(safeCsvCell(value), 'apostrophe-v1')).toBe(value);
+    expect(unescapeCsvCell("'=1+2")).toBe('=1+2');
+    expect(unescapeCsvCell("''quoted", 'apostrophe-v1')).toBe("'quoted");
+  });
   let app: FastifyInstance;
   let cookie: string;
 
@@ -70,6 +76,13 @@ describe('import/export', () => {
     expect(text).toContain('Account');
     expect(text).toContain('C001');
     expect(text).toContain('Acme Co');
+  });
+
+  it('reports an export preflight without returning a file', async () => {
+    const res = await app.inject({ method: 'GET', url: '/api/data/ERP_CustTable/export?preflight=1', headers: auth() });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ truncated: false, cap: 50_000 });
+    expect(res.headers['content-type']).toContain('application/json');
   });
 
   it('exports XLSX as a valid workbook', async () => {
