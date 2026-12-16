@@ -105,4 +105,24 @@ describe('data entity extensions in the runtime', () => {
     const headerRow = kernel.db.prepare(`SELECT reason FROM "ERP_SalesTable" WHERE salesId='SO-EXT'`).get() as { reason: string | null };
     expect(headerRow.reason ?? null).toBeNull();
   });
+
+  it('rejects both create and upsert when an extension index cannot be applied', async () => {
+    for (const accountNum of ['DUP-1', 'DUP-2']) {
+      kernel.context().newRecord('ERP_CustTable').setMany({ accountNum, name: 'Same customer' }).insert();
+    }
+    const extension = {
+      kind:'tableExtension', name:'ERP_ClientCustom_ERP_CustTable_Extension', ...CUS_MODEL,
+      table:'ERP_CustTable', fields:[{ name:'extraField', type:'string' }],
+      indexes:[{ name:'NameIdx', fields:['name'], unique:true }],
+    };
+    for (const method of ['POST','PUT'] as const) {
+      const url = '/api/designer/artifacts' + (method === 'PUT' ? '/tableExtension/' + extension.name : '');
+      const res = await app.inject({method,url,headers:auth,payload:extension});
+      expect(res.statusCode, res.body).toBe(422);
+      expect(res.json().error).toMatch(/NameIdx/);
+      expect(storedOf(kernel).some(item => item.name === extension.name)).toBe(false);
+      expect(kernel.registry.getTable(extension.table).fields.some(f => f.name === 'extraField')).toBe(false);
+      expect(kernel.db.prepare("SELECT name FROM pragma_table_info('ERP_CustTable') WHERE name='extraField'").get()).toBeUndefined();
+    }
+  });
 });

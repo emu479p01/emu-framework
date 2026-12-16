@@ -61,6 +61,8 @@ type BootStep =
   | { kind: 'app'; manifest: AppManifest; artifacts: AnyMeta[] };
 
 export interface WebArtifactError {
+  /** No candidate artifacts became active. Callers must not persist any of them. */
+  applyAborted?: boolean;
   kind: string;
   name: string;
   error: string;
@@ -289,7 +291,7 @@ export class Kernel {
    * Replace the runtime web layer: rebuilds registry, syncs data DB (business tables
    * only - no FW_WebArtifact) and designer DB (FW_WebArtifact only).
    */
-  applyWebArtifacts(artifacts: AnyMeta[]): WebArtifactError[] {
+  applyWebArtifacts(artifacts: AnyMeta[], options: { boot?: boolean } = {}): WebArtifactError[] {
     for (const current of this.registry.loadedApps()) {
       const next = artifacts.find((a) => (a as { kind: string }).kind === 'app' && a.name === current.name) as unknown as AppManifest | undefined;
       if (!next) continue;
@@ -510,11 +512,11 @@ export class Kernel {
           if (table.name === 'FW_WebArtifact') continue;
           if (previous.get(table.name) === JSON.stringify(table)) continue;
           syncTableName = table.name;
-          const syncResult = syncSchema(this.db, final, { onlyTable: table.name, deferIndexDrops: errors.length > 0 });
+          const syncResult = syncSchema(this.db, final, { onlyTable: table.name, deferIndexDrops: !!options.boot || errors.length > 0 });
           for (const indexError of syncResult.indexErrors) {
             const detail = { kind: 'table', name: indexError.table, error: `index ${indexError.name}: ${indexError.error}` };
-            errors.push(detail);
-            throw Object.assign(new Error(detail.error), { webArtifactError: detail });
+            if (options.boot) errors.push(detail);
+            else throw Object.assign(new Error(detail.error), { webArtifactError: detail });
           }
         }
         phase = 'encrypted-field-migration';
@@ -522,8 +524,8 @@ export class Kernel {
       })();
     } catch (err) {
       const webArtifactError = (err as { webArtifactError?: WebArtifactError })?.webArtifactError;
-      if (webArtifactError) return [webArtifactError];
-      errors.push({ kind: 'table', name: phase === 'table' ? syncTableName : 'encrypted-field-migration', error: err instanceof Error ? err.message : String(err) });
+      if (webArtifactError) return [{ ...webArtifactError, applyAborted: true }];
+      errors.push({ applyAborted: true, kind: 'table', name: phase === 'table' ? syncTableName : 'encrypted-field-migration', error: err instanceof Error ? err.message : String(err) });
       return errors;
     }
     // Sync designer DB for FW_WebArtifact only
