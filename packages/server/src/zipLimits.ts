@@ -1,6 +1,6 @@
 import { Unzip, UnzipInflate, UnzipPassThrough, unzipSync } from 'fflate';
 
-export interface ZipLimits { maxEntries: number; maxEntryBytes: number; maxTotalBytes: number; accept?: (name: string) => boolean }
+export interface ZipLimits { maxEntries: number; maxEntryBytes: number; maxTotalBytes: number; accept?: (name: string) => boolean; entryLimit?: (name: string) => number }
 function zipError(message: string, statusCode = 400): Error { return Object.assign(new Error(message), { statusCode }); }
 
 /** Inflate entries incrementally and stop as soon as actual output crosses a limit. */
@@ -20,7 +20,7 @@ export function unzipWithLimits(buf: Uint8Array, limits: ZipLimits): Record<stri
     file.ondata = (err, data, final) => {
       if (err) { failure = zipError('Invalid ZIP archive'); return; }
       entryBytes += data.length; total += data.length;
-      if (entryBytes > limits.maxEntryBytes || total > limits.maxTotalBytes) { failure = zipError('ZIP expands beyond the uncompressed size limit', 413); return; }
+      if (entryBytes > (limits.entryLimit?.(file.name) ?? limits.maxEntryBytes) || total > limits.maxTotalBytes) { failure = zipError('ZIP expands beyond the uncompressed size limit', 413); return; }
       chunks.push(data);
       if (final) files[file.name] = concat(chunks, entryBytes);
     };

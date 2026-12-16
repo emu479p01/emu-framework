@@ -1,7 +1,7 @@
 import { normalizeCellValue, safeCsvCell, unescapeCsvCell } from './importExport.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, extname, join } from 'node:path';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import ExcelJS from 'exceljs';
 import { parse as parseCsv } from 'csv-parse/sync';
@@ -53,14 +53,14 @@ async function parseEntityFile(kernel: Kernel, filename: string, buffer: Buffer,
     return { entity: entity.name, root: worksheetRows(root, table(kernel, entity.rootTable)), lines: Object.fromEntries((entity.lines ?? []).map((line) => [line.name, workbook.getWorksheet(line.name) ? worksheetRows(workbook.getWorksheet(line.name)!, table(kernel, line.table)) : []])) };
   }
   if (extension !== '.zip') throw Object.assign(new Error('Data Entity imports accept .xlsx or manifest CSV .zip files'), { statusCode: 415 });
-  const files = unzipWithLimits(buffer, { maxEntries: 64, maxEntryBytes: 512 * 1024 * 1024, maxTotalBytes: 512 * 1024 * 1024, accept: (name) => name === 'manifest.json' || name.endsWith('.csv') });
+  const files = unzipWithLimits(buffer, { maxEntries: 64, maxEntryBytes: 512 * 1024 * 1024, entryLimit: (name) => name === 'manifest.json' ? 1024 * 1024 : 512 * 1024 * 1024, maxTotalBytes: 512 * 1024 * 1024, accept: (name) => name === 'manifest.json' || name.endsWith('.csv') });
   if (!files['manifest.json']) throw Object.assign(new Error('CSV package is missing manifest.json'), { statusCode: 400 });
   if (files['manifest.json'].length > 1024 * 1024) throw Object.assign(new Error('CSV package manifest is too large'), { statusCode: 413 });
   let manifest: { format?: string; schemaVersion?: number; entity?: string; cellEscape?: string; sources?: Array<{ name: string; file: string }> };
   try { manifest = JSON.parse(strFromU8(files['manifest.json'])) as typeof manifest; } catch { throw Object.assign(new Error('CSV package manifest is invalid'), { statusCode: 400 }); }
-  if (manifest.format !== ENTITY_FORMAT || manifest.schemaVersion !== 1 || manifest.entity !== entity.name) throw Object.assign(new Error('CSV package manifest does not match this Data Entity'), { statusCode: 400 });
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) || manifest.format !== ENTITY_FORMAT || manifest.schemaVersion !== 1 || manifest.entity !== entity.name || !Array.isArray(manifest.sources) || manifest.sources.some((s) => !s || typeof s !== 'object' || typeof s.name !== 'string' || typeof s.file !== 'string')) throw Object.assign(new Error('CSV package manifest does not match this Data Entity'), { statusCode: 400 });
   const source = (name: string): ObjectRow[] => {
-    const declared = manifest.sources?.find((entry) => entry.name === name); if (!declared || declared.file.includes('..') || declared.file.includes('\\') || !files[declared.file]) throw Object.assign(new Error(`CSV package is missing source '${name}'`), { statusCode: 400 });
+    const declared = manifest.sources?.find((entry) => entry.name === name); if (!declared || basename(declared.file) !== declared.file || !declared.file.endsWith('.csv') || !files[declared.file]) throw Object.assign(new Error(`CSV package is missing source '${name}'`), { statusCode: 400 });
     try { return csvRows(files[declared.file]).map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, unescapeCsvCell(value, manifest.cellEscape)]))); }
     catch (error) { if (error && typeof error === 'object' && 'code' in error) throw Object.assign(error, { statusCode: 422 }); throw error; }
   };
@@ -128,16 +128,19 @@ function insertJob(kernel: Kernel, jobId: string, type: string, entityName: stri
   const now = new Date().toISOString(); kernel.db.prepare(`INSERT INTO "FW_DataJob" (createdAt,createdBy,modifiedAt,modifiedBy,jobId,type,entityName,status,requestedBy,inputPath) VALUES (?,?,?,?,?,?,?,?,?,?)`).run(now,user,now,user,jobId,type,entityName,status,user,inputPath ?? null);
 }
 
-async function cleanupEntityJobs(kernel: Kernel): Promise<void> {
-  kernel.db.prepare(`UPDATE "FW_DataJob" SET status='failed',error='interrupted',modifiedAt=CURRENT_TIMESTAMP WHERE type='entity-import' AND status='running'`).run();
+async function cleanupEntityJobs(kernel: Kernel, recoverRunning = false): Promise<void> {
+  if (recoverRunning) kernel.db.prepare(`UPDATE "FW_DataJob" SET status='failed',error='interrupted',modifiedAt=CURRENT_TIMESTAMP WHERE type='entity-import' AND status='running'`).run();
+  const ownedPath = (path: string) => resolve(path).startsWith(`${resolve(jobsPath())}/`);
   const old = kernel.db.prepare(`SELECT jobId,inputPath FROM "FW_DataJob" WHERE type='entity-import' AND status='staged' AND datetime(createdAt) < datetime('now','-24 hours')`).all() as Array<{ jobId: string; inputPath?: string }>;
-  for (const job of old) { if (job.inputPath) await rm(job.inputPath, { force: true }); kernel.db.prepare(`UPDATE "FW_DataJob" SET status='expired',inputPath=NULL,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?`).run(job.jobId); }
+  for (const job of old) { if (job.inputPath && ownedPath(job.inputPath) && basename(job.inputPath) === `${job.jobId}.json`) await rm(job.inputPath, { force: true }); kernel.db.prepare(`UPDATE "FW_DataJob" SET status='expired',inputPath=NULL,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?`).run(job.jobId); }
   const stale = kernel.db.prepare(`SELECT jobId,resultPath FROM "FW_DataJob" WHERE type='entity-import' AND resultPath IS NOT NULL`).all() as Array<{ jobId: string; resultPath: string }>;
-  for (const job of stale) { try { if (Date.now() - (await stat(job.resultPath)).mtimeMs > 7 * 86400000) { await rm(job.resultPath, { force: true }); kernel.db.prepare('UPDATE "FW_DataJob" SET resultPath=NULL WHERE jobId=?').run(job.jobId); } } catch { kernel.db.prepare('UPDATE "FW_DataJob" SET resultPath=NULL WHERE jobId=?').run(job.jobId); } }
+  for (const job of stale) { try { if (!ownedPath(job.resultPath) || basename(job.resultPath) !== `${job.jobId}-errors.csv`) continue; if (Date.now() - (await stat(job.resultPath)).mtimeMs > 7 * 86400000) { await rm(job.resultPath, { force: true }); kernel.db.prepare('UPDATE "FW_DataJob" SET resultPath=NULL WHERE jobId=?').run(job.jobId); } } catch { kernel.db.prepare('UPDATE "FW_DataJob" SET resultPath=NULL WHERE jobId=?').run(job.jobId); } }
 }
 
 export function registerDataEntityRoutes(app: FastifyInstance, kernel: Kernel, deps: { userCtx: (request: FastifyRequest) => DataContext }): void {
-  app.addHook('onReady', async () => { await cleanupEntityJobs(kernel); const timer = setInterval(() => { void cleanupEntityJobs(kernel); }, 60 * 60 * 1000); timer.unref(); });
+  let cleanupTimer: ReturnType<typeof setInterval> | undefined; let cleanupRunning: Promise<void> | undefined;
+  app.addHook('onReady', async () => { await cleanupEntityJobs(kernel, true); cleanupTimer = setInterval(() => { if (!cleanupRunning) cleanupRunning = cleanupEntityJobs(kernel).catch((error) => app.log.error({ err: error }, 'Data job cleanup failed')).finally(() => { cleanupRunning = undefined; }); }, 60 * 60 * 1000); cleanupTimer.unref(); });
+  app.addHook('onClose', async () => { if (cleanupTimer) clearInterval(cleanupTimer); await cleanupRunning; });
   app.get<{ Params: { name: string }; Querystring: { format?: string; preflight?: string } }>('/api/data-entities/:name/export', async (request, reply) => {
     const entity = kernel.registry.getDataEntity(request.params.name); const ctx = deps.userCtx(request); assertPermission(ctx, entity, 'read');
     const rootMeta = table(kernel, entity.rootTable); const found = ctx.select(entity.rootTable).limit(50_001).toArray(); const truncated = found.length > 50_000; const headers = found.slice(0, 50_000);
