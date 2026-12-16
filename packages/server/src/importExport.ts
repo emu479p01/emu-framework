@@ -15,6 +15,10 @@ export interface ImportExportDeps {
   writableBody: (tableName: string, body: { [field: string]: FieldValue }, operation?: 'create' | 'update') => { [field: string]: FieldValue };
 }
 
+export function listSearchFields(table: TableMeta): string[] {
+  return table.fields.filter((field) => !field.encrypted && (field.type === 'string' || field.type === 'int' || field.type === 'real')).map((field) => field.name);
+}
+
 /** Shared by the generic list route and export — builds a Query from filter.<field> and sort query params. */
 export function buildFilteredQuery(
   ctx: DataContext,
@@ -179,7 +183,7 @@ export function registerImportExportRoutes(app: FastifyInstance, kernel: Kernel,
     async (req, reply) => {
       const table = dataTable(req.params.table, req);
       const ctx = userCtx(req);
-      const q = buildFilteredQuery(ctx, table.name, req.query, coerce, table.fields.filter((field) => !field.encrypted).map((field) => field.name));
+      const q = buildFilteredQuery(ctx, table.name, req.query, coerce, listSearchFields(table));
       q.limit(EXPORT_ROW_CAP + 1);
       const found = q.toArray(); const truncated = found.length > EXPORT_ROW_CAP; const rows = found.slice(0, EXPORT_ROW_CAP).map((r) => r.toObject());
       if (req.query.preflight === '1') return { truncated, cap: EXPORT_ROW_CAP };

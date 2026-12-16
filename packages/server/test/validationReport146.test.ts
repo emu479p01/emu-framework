@@ -81,6 +81,14 @@ describe('PU 1.4.6 data validation report (#59)', () => {
     }
   }, 60_000);
 
+  it('allows a client to detect a refresh by another administrator between pages', async () => {
+    const first = (await report('?refresh=1')).json();
+    const page = '?offset=500&scanId=' + first.scanId;
+    expect((await report(page)).statusCode).toBe(200);
+    await report('?refresh=1');
+    expect((await report(page)).statusCode).toBe(409);
+  });
+
   it('ignores refresh=1 on later pages, so their offsets keep addressing the same list', async () => {
     const first = (await report('?refresh=1')).json();
     const later = (await report('?offset=500&refresh=1')).json();

@@ -44,7 +44,7 @@ import {
 } from './auth.js';
 import { bootWebArtifacts, registerDesignerRoutes } from './designer.js';
 import { seedDesignerDb } from './seeder.js';
-import { buildFilteredQuery, registerImportExportRoutes } from './importExport.js';
+import { buildFilteredQuery, registerImportExportRoutes, listSearchFields } from './importExport.js';
 import { registerReportRoutes } from './reports.js';
 import { registerFontRoutes } from './fontManager.js';
 import { registerSystemMaintenanceRoutes } from './systemMaintenance.js';
@@ -1075,7 +1075,7 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
       const table = dataTable(req.params.table, req);
       const ctx = userCtx(req);
       const query = req.query as unknown as { [key: string]: string | undefined };
-      const searchable = table.fields.filter((field) => !field.encrypted && (field.type === 'string' || field.type === 'int' || field.type === 'real')).map((field) => field.name);
+      const searchable = listSearchFields(table);
       const q = buildFilteredQuery(ctx, table.name, query, coerce, searchable);
       const countQ = buildFilteredQuery(ctx, table.name, query, coerce, searchable);
       const limit = wholeNumber(req.query.limit, 50, 500);

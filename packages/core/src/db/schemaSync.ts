@@ -113,6 +113,15 @@ function syncTable(db: Database, table: TableMeta, result: SyncResult, deferInde
 
 const quote = (identifier: string) => `"${identifier.replaceAll('"', '""')}"`;
 
+// Before 1.4.6 SQLite retained the exact generated DDL except for IF NOT EXISTS.
+// Only recognize a declared name and the precise simple column list emitted then.
+function isLegacyIndex(db: Database, table: string, name: string, sql: string): boolean {
+  const columns = db.prepare(`PRAGMA index_info(${quote(name)})`).all() as { name: string | null }[];
+  if (!columns.length || columns.some(column => column.name === null)) return false;
+  const body = `INDEX ${quote(name)} ON ${quote(table)} (${columns.map(column => quote(column.name!)).join(', ')})`;
+  return sql === `CREATE ${body}` || sql === `CREATE UNIQUE ${body}`;
+}
+
 function syncIndexes(db: Database, table: TableMeta, result: SyncResult, deferIndexDrops: boolean): void {
   const declared = new Set<string>();
   const managed = db.prepare('SELECT indexName, definition FROM "FW_ManagedIndex" WHERE tableName = ?')
@@ -135,6 +144,11 @@ function syncIndexes(db: Database, table: TableMeta, result: SyncResult, deferIn
       continue;
     }
     try {
+      if (existing && !prior.has(name) && isLegacyIndex(db, table.name, name, existing)) {
+        // Retain ownership of the old definition even if a new unique constraint fails.
+        remember.run(table.name, name, existing);
+        prior.set(name, existing);
+      }
       if (existing !== undefined && existing !== prior.get(name)) {
         throw new Error(`index ${name} exists but is not framework-managed`);
       }

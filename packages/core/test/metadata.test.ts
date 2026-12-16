@@ -349,6 +349,35 @@ describe('syncSchema', () => {
     }
   });
 
+  it('repairs a drifted 1.4.5 index on first sync and rolls back a conflicting unique change', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'emu-drift-'));
+    const file = join(dir, 'data.sqlite');
+    const registry = new MetadataRegistry();
+    registry.registerApp(testManifest('a'), [{
+      kind:'table', name:'A_Row', fields:[{name:'x',type:'string'}, {name:'y',type:'string'}],
+      indexes:[{name:'LookupIdx',fields:['y'],unique:true}],
+    }]);
+    const legacy = new DatabaseCtor(file);
+    legacy.exec(`CREATE TABLE "A_Row" (id INTEGER PRIMARY KEY, x TEXT, y TEXT);
+      CREATE INDEX IF NOT EXISTS "A_Row_LookupIdx" ON "A_Row" ("x", "y");
+      INSERT INTO A_Row(x,y) VALUES ('a','same'),('b','same')`);
+    legacy.close();
+    const db = new DatabaseCtor(file);
+    try {
+      const sql = () => db.prepare("SELECT sql FROM sqlite_schema WHERE name='A_Row_LookupIdx'").pluck().get();
+      const old = sql();
+      expect(syncSchema(db, registry).indexErrors[0]?.error).toMatch(/unique/i);
+      expect(sql()).toBe(old);
+      db.exec("UPDATE A_Row SET y='other' WHERE x='b'; DELETE FROM FW_ManagedIndex");
+      const result = syncSchema(db, registry);
+      expect(result.indexErrors).toEqual([]);
+      expect(result.changedIndexes).toEqual(['A_Row_LookupIdx']);
+      expect(sql()).toBe('CREATE UNIQUE INDEX "A_Row_LookupIdx" ON "A_Row" ("y")');
+      expect(db.prepare('SELECT definition FROM FW_ManagedIndex').pluck().get()).toBe(sql());
+      expect(syncSchema(db, registry).changedIndexes).toEqual([]);
+    } finally { db.close(); rmSync(dir,{recursive:true,force:true}); }
+  });
+
   it('does not replace an unowned index even when its name matches a declaration', () => {
     const db = new DatabaseCtor(':memory:');
     const registry = (fields: string[], indexes: TableMeta['indexes'] = []) => {

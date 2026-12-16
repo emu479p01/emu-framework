@@ -36,7 +36,8 @@ interface ValidationViolation { table: string; id: number; field: string; issue:
 interface ValidationScan {
   registry: Kernel['registry'];
   scannedAt: string;
-  scannedAtMs: number;
+  scanId: string;
+  completedAtMs: number;
   /** Full number of violations found, even past the stored limit. */
   count: number;
   violations: ValidationViolation[];
@@ -72,7 +73,7 @@ async function scanDataValidation(kernel: Kernel, registry: Kernel['registry']):
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
   }
-  return { registry, scannedAt: new Date(scannedAtMs).toISOString(), scannedAtMs, count, violations };
+  return { registry, scannedAt: new Date(scannedAtMs).toISOString(), scanId: randomBytes(16).toString('hex'), completedAtMs: Date.now(), count, violations };
 }
 
 function viewTables(view: ViewMeta): string[] {
@@ -347,7 +348,7 @@ export function registerViewRoutes(app: FastifyInstance, kernel: Kernel, deps: V
     // The cache is tied to one registry object; a new registry means the table set may differ.
     if (validationCache && validationCache.registry !== registry) dropValidationCache();
     if (validationInFlight && validationInFlight.registry !== registry) validationInFlight = null;
-    if (validationCache && Date.now() - validationCache.scannedAtMs >= VALIDATION_SCAN_TTL_MS) dropValidationCache();
+    if (validationCache && Date.now() - validationCache.completedAtMs >= VALIDATION_SCAN_TTL_MS) dropValidationCache();
     // Only the first page starts a scan. Later pages must read the list their offsets came from.
     if (offset > 0) {
       if (!validationCache) return Promise.reject(Object.assign(new Error('The data validation report has expired. Reload it from the first page.'), { statusCode: 409 }));
@@ -364,16 +365,20 @@ export function registerViewRoutes(app: FastifyInstance, kernel: Kernel, deps: V
     return startValidationScan(registry);
   };
 
-  app.get<{ Querystring: { offset?: string; refresh?: string } }>('/api/system/data-validation-report', async (req) => {
+  app.get<{ Querystring: { offset?: string; refresh?: string; scanId?: string } }>('/api/system/data-validation-report', async (req) => {
     deps.requireAdmin(req);
     const offset = Math.max(0, Math.trunc(Number(req.query.offset) || 0));
     const scan = await validationScan(req.query.refresh === '1', offset);
+    if (offset > 0 && req.query.scanId && req.query.scanId !== scan.scanId) {
+      throw Object.assign(new Error('The report has changed. Reload it from the first page.'), { statusCode: 409 });
+    }
     const violations = scan.violations.slice(offset, offset + VALIDATION_PAGE_SIZE);
     const next = offset + violations.length;
     return {
       count: scan.count,
       violations,
       nextOffset: next < scan.violations.length ? next : null,
+      scanId: scan.scanId,
       scannedAt: scan.scannedAt,
       truncated: scan.count > scan.violations.length,
     };

@@ -79,6 +79,20 @@ describe('import/export', () => {
     expect(text).toContain('Acme Co');
   });
 
+  it('searches the same fields in the list and CSV export, excluding date-only matches', async () => {
+    const db = (app as unknown as { kernel: Kernel }).kernel.db;
+    db.exec('SAVEPOINT search_export');
+    try {
+      db.exec(`INSERT INTO ERP_SalesTable(salesId,orderDate) VALUES ('DATE-ONLY','2038-02-01'),('SO-2038','2025-01-01')`);
+      const url = '/api/data/ERP_SalesTable';
+      const list = await app.inject({url:url+'?search=2038',headers:auth()});
+      expect(list.json().data.map((row: { salesId:string }) => row.salesId)).toEqual(['SO-2038']);
+      const csv = await app.inject({url:url+'/export?format=csv&search=2038',headers:auth()});
+      expect(csv.body).toContain('SO-2038');
+      expect(csv.body).not.toContain('DATE-ONLY');
+    } finally { db.exec('ROLLBACK TO search_export; RELEASE search_export'); }
+  });
+
   it('reports an export preflight without returning a file', async () => {
     const res = await app.inject({ method: 'GET', url: '/api/data/ERP_CustTable/export?preflight=1', headers: auth() });
     expect(res.statusCode).toBe(200);
