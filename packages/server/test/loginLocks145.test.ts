@@ -41,9 +41,9 @@ describe('PU 1.4.5 sign-in (S2, #52, L2)', () => {
     expect((await signIn(app, 'admin', TEST_ADMIN_PASSWORD, '203.0.113.60')).statusCode).toBe(200);
   });
 
-  it('keeps another address usable even after failures across many addresses', async () => {
+  it('keeps another address usable after failures across many addresses, below the account limit', async () => {
     const { app } = await boot();
-    for (let index = 0; index < 50; index += 1) await signIn(app, 'admin', 'Wrong-password-123', `192.0.2.${index + 1}`);
+    for (let index = 0; index < 49; index += 1) await signIn(app, 'admin', 'Wrong-password-123', `192.0.2.${index + 1}`);
     expect((await signIn(app, 'admin', TEST_ADMIN_PASSWORD, '198.51.100.99')).statusCode).toBe(200);
   });
 

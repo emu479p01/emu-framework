@@ -37,9 +37,10 @@ import { registerAppModelRoutes } from './appModels.js';
 import { deleteRecordAttachments, registerAttachmentRoutes, validateFunctionImages } from './attachments.js';
 import { registerDataEntityRoutes } from './dataEntities.js';
 import { registerArchiveRoutes } from './archive.js';
+import { clientAddressKey } from './clientAddress.js';
 import {
   activeLoginLock, clearLoginFailures, ensureLoginLockTable, equalizeLoginTiming, hashPassword, login, loginLockKey,
-  logout, LOGIN_MAX_FAILURES, recordLoginFailure, resolveSession, verifyPassword, type AuthUser,
+  logout, LOGIN_MAX_FAILURES, LOGIN_TRUST_MS, recordLoginFailure, rememberLoginDevice, resolveSession, verifyPassword, type AuthUser,
 } from './auth.js';
 import { bootWebArtifacts, registerDesignerRoutes } from './designer.js';
 import { seedDesignerDb } from './seeder.js';
@@ -75,7 +76,7 @@ const SECURE_COOKIES = process.env.NODE_ENV === 'production' || process.env.EMU_
 const PROTECTED_TABLES = new Set([
   'FW_User', 'FW_UserRole', 'FW_AppAccess', 'FW_Session', 'FW_WebArtifact', 'FW_NavigationItem', 'FW_Blob', 'FW_Attachment',
   'FW_Migration', 'FW_ViewToken', 'FW_ViewTokenScope', 'FW_DataJob', 'FW_ArchivePolicy',
-  'FW_LoginLock', 'FW_AccessRevocationAudit', 'FW_AppAccessOrigin', 'FW_ArchiveUndo',
+  'FW_LoginLock', 'FW_LoginTrust', 'FW_AccessRevocationAudit', 'FW_AppAccessOrigin', 'FW_ArchiveUndo',
 ]);
 const SETUP_TTL_MS = 15 * 60 * 1000;
 const SETUP_MAX_FAILURES = 10;
@@ -83,6 +84,8 @@ const SETUP_MAX_FAILURES = 10;
 const LOGIN_IP_MAX_PER_MINUTE = 10;
 /** Sign-in requests per IP per minute when no trusted proxy is configured and the IP may be a shared proxy. */
 const LOGIN_IP_CEILING_PER_MINUTE = 300;
+
+let warnedUntrustedForwardedFor = false;
 
 /**
  * Parses EMU_TRUST_PROXY. Default (unset or "false") trusts no proxy, so X-Forwarded-For cannot
@@ -735,36 +738,53 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
     return current.count > LOGIN_IP_MAX_PER_MINUTE;
   };
   app.register(async (signInScope) => {
-    await signInScope.register(rateLimit, { global: false });
+    await signInScope.register(rateLimit, { global: false, keyGenerator: (req) => clientAddressKey(req.ip) });
     signInScope.post<{ Body: { username?: string; password?: string } }>('/api/login', {
       config: { rateLimit: { max: proxyTrusted ? LOGIN_IP_MAX_PER_MINUTE : LOGIN_IP_CEILING_PER_MINUTE, timeWindow: '1 minute' } },
     }, (req, reply) => {
       if (setupRequired) return reply.status(409).send({ error: 'Administrator setup is required' });
+      if (!warnedUntrustedForwardedFor && !process.env.EMU_TRUST_PROXY?.trim() && req.headers['x-forwarded-for'] !== undefined) {
+        warnedUntrustedForwardedFor = true;
+        console.warn('[Auth] X-Forwarded-For received but EMU_TRUST_PROXY is not set; all clients behind a reverse proxy share one address. Set EMU_TRUST_PROXY if this server is behind a proxy.');
+      }
       const { username, password } = req.body ?? {};
       // Every rejection has the same status and body, so a locked, disabled, unknown or wrong-password
       // username cannot be told apart from the response alone.
       const reject = () => reply.status(401).send({ error: 'Invalid credentials' });
       if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) return reject();
       const now = Date.now();
-      if (!proxyTrusted && overPairLimit(`${req.ip}|${loginLockKey(username)}`, now)) {
+      if (!proxyTrusted && overPairLimit(`${clientAddressKey(req.ip)}|${loginLockKey(username)}`, now)) {
         return reply.status(429).send({ statusCode: 429, error: 'Too Many Requests', message: 'Rate limit exceeded, retry in 1 minute' });
       }
       const key = loginLockKey(username);
-      if (activeLoginLock(kernel.db, username, now, req.ip)) {
+      // The device cookie is named per username so several users of one browser each keep theirs.
+      const deviceCookie = `nf_device_${createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
+      const deviceToken = req.cookies[deviceCookie];
+      const attempt = { throttlePair: !proxyTrusted, deviceToken };
+      if (activeLoginLock(kernel.db, username, now, req.ip, attempt)) {
         equalizeLoginTiming(password);
         console.warn(`[Auth] Sign-in refused: ${JSON.stringify(key)} is locked (client ${req.ip})`);
         return reject();
       }
       const token = login(systemCtx(), username, password);
       if (!token) {
-        const outcome = recordLoginFailure(kernel.db, username, now, req.ip);
+        const outcome = recordLoginFailure(kernel.db, username, now, req.ip, attempt);
         console.warn(`[Auth] Failed sign-in for ${JSON.stringify(key)} (client ${req.ip})`);
         if (outcome.locked) {
-          console.warn(`[Auth] ${JSON.stringify(key)} locked until ${outcome.lockedUntil} after ${LOGIN_MAX_FAILURES} failed sign-ins (client ${req.ip})`);
+          console.warn(`[Auth] ${JSON.stringify(key)} ${proxyTrusted ? 'locked' : 'throttled'} until ${outcome.lockedUntil} after ${LOGIN_MAX_FAILURES} or more failed sign-ins (client ${req.ip})`);
+        }
+        if (outcome.accountThrottledUntil) {
+          console.warn(`[Auth] ${JSON.stringify(key)} throttled for all new browsers until ${outcome.accountThrottledUntil} after many failed sign-ins`);
         }
         return reject();
       }
       clearLoginFailures(kernel.db, username, req.ip);
+      // Only browsers (which send Origin on a POST) are remembered; API clients keep a single session cookie.
+      if (req.headers.origin !== undefined) {
+        const nextDeviceToken = randomBytes(32).toString('hex');
+        rememberLoginDevice(kernel.db, username, nextDeviceToken, now, deviceToken);
+        reply.setCookie(deviceCookie, nextDeviceToken, { path: '/api/login', httpOnly: true, sameSite: 'lax', secure: SECURE_COOKIES, maxAge: LOGIN_TRUST_MS / 1000 });
+      }
       reply.setCookie(COOKIE_NAME, token, { path: '/', httpOnly: true, sameSite: 'lax', secure: SECURE_COOKIES });
       return { ok: true };
     });

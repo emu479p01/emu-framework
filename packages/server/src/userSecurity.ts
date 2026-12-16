@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Kernel } from '@emu/core';
-import { createSession, hashPassword, MIN_PASSWORD_LENGTH, unlockLogin, verifyPassword, type AuthUser } from './auth.js';
+import { createSession, hashPassword, MIN_PASSWORD_LENGTH, revokeLoginTrust, unlockLogin, verifyPassword, type AuthUser } from './auth.js';
 
 interface AppGrantInput { appName?: string; canOpen?: boolean; canCustomize?: boolean }
 interface UserInput {
@@ -226,6 +226,7 @@ export function registerUserSecurityRoutes(
     const userRow = user!;
     kernel.db.transaction(() => {
       kernel.db.prepare('UPDATE "FW_User" SET passwordHash=?, password=NULL, modifiedAt=CURRENT_TIMESTAMP, modifiedBy=? WHERE id=?').run(hashPassword(password), deps.requireAdmin(req), id);
+      revokeLoginTrust(kernel.db, (kernel.db.prepare('SELECT username FROM "FW_User" WHERE id=?').get(id) as { username: string }).username);
       kernel.db.prepare('DELETE FROM "FW_Session" WHERE username=?').run(userRow.username);
     })();
     return { ok: true };
@@ -240,6 +241,7 @@ export function registerUserSecurityRoutes(
     if (!user || !verifyPassword(currentPassword, user.passwordHash)) bad('Current password is incorrect', 403);
     kernel.db.transaction(() => {
       kernel.db.prepare('UPDATE "FW_User" SET passwordHash=?, password=NULL, modifiedAt=CURRENT_TIMESTAMP, modifiedBy=? WHERE username=?').run(hashPassword(newPassword), auth.username, auth.username);
+      revokeLoginTrust(kernel.db, auth.username);
       kernel.db.prepare('DELETE FROM "FW_Session" WHERE username=?').run(auth.username);
     })();
     const token = createSession(kernel.context({ user: auth.username }), auth.username);
