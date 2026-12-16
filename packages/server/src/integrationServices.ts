@@ -203,7 +203,8 @@ export async function httpRequest(input: HttpRequestInput): Promise<HttpResponse
       headers = new Headers(headers);
       for (const name of ['authorization', 'cookie', 'proxy-authorization']) headers.delete(name);
     }
-    if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === 'POST')) {
+    // A HEAD request keeps its method across 303, so only other methods switch to GET.
+    if ((response.status === 303 && method !== 'HEAD') || ((response.status === 301 || response.status === 302) && method === 'POST')) {
       method = 'GET'; body = undefined;
       headers = new Headers(headers); headers.delete('content-type'); headers.delete('content-length');
     }

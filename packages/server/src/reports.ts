@@ -16,6 +16,9 @@ import { DEFAULT_REPORT_FONT, THAI_REPORT_FONT, pdfFontSupports, registerPdfFont
 pdfMake.setLocalAccessPolicy(() => true);
 pdfMake.setUrlAccessPolicy(() => false);
 
+/** Rows rendered into one report PDF; a larger result is cut here and the document says so. */
+const REPORT_PDF_ROW_CAP = 1000;
+
 export interface ReportRouteDeps {
   userCtx: (req: FastifyRequest) => DataContext;
   coerce: (tableName: string, field: string, value: string) => string | number | boolean | null;
@@ -472,19 +475,26 @@ export function registerReportRoutes(app: FastifyInstance, kernel: Kernel, deps:
       }
 
       let mainRows: ReportRow[];
+      let truncated = false;
       if (req.query.id) {
         const rec = ctx.find(report.dataSource, Number(req.query.id));
         if (!rec) return reply.status(404).send({ error: 'Not found' });
         mainRows = [rec.toObject()];
       } else {
         const q = buildFilteredQuery(ctx, report.dataSource, { ...filters, sort: req.query.sort }, coerce);
-        q.limit(1000);
-        mainRows = q.toArray().map((r) => r.toObject());
+        // One extra row tells a capped document apart from one that has exactly the cap.
+        q.limit(REPORT_PDF_ROW_CAP + 1);
+        const fetched = q.toArray().map((r) => r.toObject());
+        truncated = fetched.length > REPORT_PDF_ROW_CAP;
+        mainRows = fetched.slice(0, REPORT_PDF_ROW_CAP);
       }
+      if (req.query.preflight === '1') return { truncated, cap: REPORT_PDF_ROW_CAP };
 
       const docDefinition = buildDocDefinition(kernel, ctx, report, mainRows);
+      if (truncated) (docDefinition.content as unknown[]).push({ text: 'Showing the first 1,000 rows', italics: true, margin: [0, 8, 0, 0] });
       const warnings = validateReportLayout(report).filter((diagnostic) => diagnostic.severity === 'warning');
       if (warnings.length) reply.header('X-Emu-Report-Warnings', String(warnings.length));
+      if (truncated) reply.header('X-Emu-Export-Truncated', String(REPORT_PDF_ROW_CAP));
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- our dynamic content tree isn't worth typing against pdfmake's Content union
       const buffer = await pdfMake.createPdf(docDefinition as any).getBuffer();
 

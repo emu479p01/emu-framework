@@ -4,9 +4,9 @@ import { computed, h, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   NButton, NCheckbox, NCheckboxGroup, NDropdown, NEmpty, NInput,
-  NPopover, NSelect, NSpace, useMessage, type DataTableColumns, type DataTableSortState,
+  NPopover, NSelect, NSpace, useDialog, useMessage, type DataTableColumns, type DataTableSortState,
 } from 'naive-ui';
-import { api, ApiError, type Row } from '../api';
+import { api, ApiError, exportPreflight, type Row } from '../api';
 import { useMeta } from '../stores/meta';
 import ImportDialog from './ImportDialog.vue';
 import ActionDialog from '../components/ActionDialog.vue';
@@ -18,6 +18,7 @@ const props = defineProps<{ formName: string; appName?: string }>();
 const router = useRouter();
 const meta = useMeta();
 const message = useMessage();
+const dialog = useDialog();
 const rows = ref<Row[]>([]);
 const total = ref(0);
 const loading = ref(false);
@@ -113,11 +114,26 @@ function printReport(name: string) {
   const report = meta.reportsFor(table.value!.name).find((item) => item.name === name);
   if (report) selectedReport.value = report;
 }
+function downloadExport(url: string) {
+  const link = document.createElement('a'); link.href = url; link.rel = 'noopener'; document.body.appendChild(link); link.click(); link.remove();
+}
+// Ask the server first: a capped export gets a warning before the file is downloaded.
+async function startExport(url: string) {
+  const preflight = await exportPreflight(url);
+  if (!preflight?.truncated) { downloadExport(url); return; }
+  dialog.warning({
+    title: 'Export is capped',
+    content: `Only the first ${preflight.cap.toLocaleString('en-US')} rows will be exported. Add a filter or continue`,
+    positiveText: 'Continue',
+    negativeText: 'Add a filter',
+    onPositiveClick: () => downloadExport(url),
+  });
+}
 function exportData(format: string) {
   if (!table.value) return;
-  const link = document.createElement('a'); link.href = api.exportUrl(table.value.name, format as 'csv' | 'xlsx'); link.rel = 'noopener'; document.body.appendChild(link); link.click(); link.remove();
+  void startExport(api.exportUrl(table.value.name, format as 'csv' | 'xlsx'));
 }
-function exportEntity(format:'xlsx'|'csv'){if(!activeEntity.value)return;const link=document.createElement('a');link.href=`/api/data-entities/${encodeURIComponent(activeEntity.value.name)}/export?format=${format}`;document.body.appendChild(link);link.click();link.remove();}
+function exportEntity(format:'xlsx'|'csv'){if(!activeEntity.value)return;void startExport(`/api/data-entities/${encodeURIComponent(activeEntity.value.name)}/export?format=${format}`);}
 function back() { window.history.length > 1 ? router.back() : router.push(formPath.value || '/'); }
 </script>
 

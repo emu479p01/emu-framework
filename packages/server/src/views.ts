@@ -26,6 +26,55 @@ function legacyFieldError(kernel: Kernel, field: FieldMeta, value: unknown): str
   return null;
 }
 
+const VALIDATION_SCAN_TTL_MS = 5 * 60 * 1000;
+const VALIDATION_CHUNK_ROWS = 2000;
+const VALIDATION_STORED_LIMIT = 100_000;
+const VALIDATION_PAGE_SIZE = 500;
+
+interface ValidationViolation { table: string; id: number; field: string; issue: string }
+interface ValidationScan {
+  registry: Kernel['registry'];
+  scannedAt: string;
+  scannedAtMs: number;
+  /** Full number of violations found, even past the stored limit. */
+  count: number;
+  violations: ValidationViolation[];
+}
+
+/**
+ * Walks each table by primary key in small chunks. Each chunk is fully read before the next
+ * query, and the loop yields between chunks. No better-sqlite3 iterator stays open across an await,
+ * because that would make the connection busy for every other request.
+ */
+async function scanDataValidation(kernel: Kernel): Promise<ValidationScan> {
+  const registry = kernel.registry;
+  const scannedAtMs = Date.now();
+  const violations: ValidationViolation[] = [];
+  let count = 0;
+  for (const table of registry.allTables()) {
+    if (table.name.startsWith('FW_')) continue;
+    const fields = table.fields.filter((field) => !field.encrypted && (field.mandatory || field.maxLength !== undefined || ['date', 'int', 'real', 'enum', 'reference'].includes(field.type)));
+    if (!fields.length) continue;
+    const columns = fields.map((field) => quote(storageField(field.name))).join(', ');
+    const chunk = kernel.db.prepare(`SELECT id, ${columns} FROM ${quote(table.name)} WHERE id>? ORDER BY id LIMIT ?`);
+    let after = 0;
+    for (;;) {
+      const rows = chunk.all(after, VALIDATION_CHUNK_ROWS) as Array<Record<string, unknown> & { id: number }>;
+      if (!rows.length) break;
+      for (const row of rows) for (const field of fields) {
+        const issue = legacyFieldError(kernel, field, row[storageField(field.name)]);
+        if (!issue) continue;
+        count += 1;
+        if (violations.length < VALIDATION_STORED_LIMIT) violations.push({ table: table.name, id: row.id, field: field.name, issue });
+      }
+      if (rows.length < VALIDATION_CHUNK_ROWS) break;
+      after = rows[rows.length - 1]!.id;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  return { registry, scannedAt: new Date(scannedAtMs).toISOString(), scannedAtMs, count, violations };
+}
+
 function viewTables(view: ViewMeta): string[] {
   return [view.source.table, ...(view.joins ?? []).map((join) => join.table)];
 }
@@ -248,30 +297,53 @@ export function registerViewRoutes(app: FastifyInstance, kernel: Kernel, deps: V
     const query = queryOf(req);
     if ((query.format ?? 'csv').toLowerCase() !== 'csv') throw new ValidationError('Only CSV export is supported');
     const compiled = compile(kernel, view, query, auth.ctx?.policy.rowScope);
-    const data = kernel.db.prepare(`${compiled.sql} LIMIT ?`).all(...compiled.parameters, deps.csvMaxRows);
+    // One extra row tells a capped export apart from one that happens to be exactly the cap.
+    const probe = kernel.db.prepare(`${compiled.sql} LIMIT ?`).all(...compiled.parameters, deps.csvMaxRows + 1);
+    const truncated = probe.length > deps.csvMaxRows;
+    if (query.preflight === '1') return { truncated, cap: deps.csvMaxRows };
+    const data = truncated ? probe.slice(0, deps.csvMaxRows) : probe;
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header('Content-Disposition', `attachment; filename="${view.name}.csv"`);
+    if (truncated) reply.header('X-Emu-Export-Truncated', String(deps.csvMaxRows));
     const safe = data.map((row) => Object.fromEntries(Object.entries(row as Record<string, unknown>).map(([key, value]) => [key, safeCsvCell(value)])));
     return '\uFEFF' + stringify(safe, { header: true, columns: compiled.schema.map((column) => ({ key: column.name, header: safeCsvCell(column.label) })) });
   });
 
-  app.get<{ Querystring: { offset?: string } }>('/api/system/data-validation-report', (req) => {
+  // One shared scan per kernel: concurrent requests await the same run, later pages read the cached result.
+  let validationCache: ValidationScan | null = null;
+  let validationInFlight: { registry: Kernel['registry']; promise: Promise<ValidationScan> } | null = null;
+  const validationScan = (refresh: boolean, offset: number): Promise<ValidationScan> => {
+    const registry = kernel.registry;
+    // The cache is tied to one registry object; a new registry means the table set may differ.
+    if (validationCache && validationCache.registry !== registry) validationCache = null;
+    if (validationInFlight && validationInFlight.registry !== registry) validationInFlight = null;
+    const fresh = validationCache !== null && Date.now() - validationCache.scannedAtMs < VALIDATION_SCAN_TTL_MS;
+    // Pages after the first never rescan, so offsets always address the same list.
+    if (validationCache && !refresh && (offset > 0 || fresh)) return Promise.resolve(validationCache);
+    if (validationInFlight) return validationInFlight.promise;
+    const promise = scanDataValidation(kernel).then((scan) => {
+      validationCache = scan;
+      return scan;
+    }).finally(() => {
+      if (validationInFlight?.promise === promise) validationInFlight = null;
+    });
+    validationInFlight = { registry, promise };
+    return promise;
+  };
+
+  app.get<{ Querystring: { offset?: string; refresh?: string } }>('/api/system/data-validation-report', async (req) => {
     deps.requireAdmin(req);
     const offset = Math.max(0, Math.trunc(Number(req.query.offset) || 0));
-    const violations: Array<{ table: string; id: number; field: string; issue: string }> = [];
-    let count = 0;
-    for (const table of kernel.registry.allTables()) {
-      if (table.name.startsWith('FW_')) continue;
-      const fields = table.fields.filter((field) => !field.encrypted && (field.mandatory || field.maxLength !== undefined || ['date', 'int', 'real', 'enum', 'reference'].includes(field.type)));
-      if (!fields.length) continue;
-      const columns = fields.map((field) => quote(storageField(field.name))).join(', ');
-      const rows = kernel.db.prepare(`SELECT id, ${columns} FROM ${quote(table.name)} ORDER BY id`).iterate() as Iterable<Record<string, unknown> & { id: number }>;
-      for (const row of rows) for (const field of fields) {
-        const issue = legacyFieldError(kernel, field, row[storageField(field.name)]);
-        if (issue && count++ >= offset && violations.length < 500) violations.push({ table: table.name, id: row.id, field: field.name, issue });
-      }
-    }
-    return { count, violations, nextOffset: offset + violations.length < count ? offset + violations.length : null };
+    const scan = await validationScan(req.query.refresh === '1', offset);
+    const violations = scan.violations.slice(offset, offset + VALIDATION_PAGE_SIZE);
+    const next = offset + violations.length;
+    return {
+      count: scan.count,
+      violations,
+      nextOffset: next < scan.violations.length ? next : null,
+      scannedAt: scan.scannedAt,
+      truncated: scan.count > scan.violations.length,
+    };
   });
 
   app.get<{ Params: { name: string } }>('/api/charts/:name', (req) => {
