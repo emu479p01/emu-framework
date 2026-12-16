@@ -75,12 +75,13 @@ const DESIGNER_KINDS = new Set([
   'dataEntityExtension',
 ]);
 
-function loadStored(kernel: Kernel): MetadataArtifact[] {
+function loadStored(kernel: Kernel, skipped?: WebArtifactError[]): MetadataArtifact[] {
   const artifacts: MetadataArtifact[] = [];
   for (const row of kernel.designerContext().select('FW_WebArtifact').toArray()) {
     try {
       artifacts.push(JSON.parse(row.f.json as string) as MetadataArtifact);
     } catch {
+      skipped?.push({ kind: 'artifact', name: String(row.f.name), error: 'Invalid JSON' });
       console.warn(`FW_WebArtifact '${row.f.name}': invalid JSON — skipped`);
     }
   }
@@ -135,8 +136,10 @@ export function persistStoredArtifacts(kernel: Kernel, candidate: MetadataArtifa
 /** Load stored web artifacts and merge them into the registry (boot). */
 export function bootWebArtifacts(kernel: Kernel): WebArtifactError[] {
   backfillArtifactColumns(kernel);
-  const stored = loadStored(kernel);
-  const errors = kernel.applyWebArtifacts(stored as unknown as AnyMeta[]);
+  const errors: WebArtifactError[] = [];
+  const stored = loadStored(kernel, errors);
+  errors.push(...kernel.applyWebArtifacts(stored as unknown as AnyMeta[], { boot: true }));
+  if (errors.length) console.warn('[Schema sync] Deferring index removal until all artifacts load successfully.');
   for (const e of errors) {
     console.warn(`Web artifact ${e.kind} '${e.name}' skipped: ${e.error}`);
   }
@@ -686,7 +689,7 @@ export function registerDesignerRoutes(
       const candidates = [...stored, artifact];
       assertExecutable(req, stored, candidates);
       const errors = kernel.applyWebArtifacts(candidates as unknown as AnyMeta[]);
-      const own = errors.find((error) => error.name === name);
+      const own = errors.find((error) => error.applyAborted || error.name === name);
       if (own) {
         lastErrors = errors;
         return reply.status(422).send({ error: own.error });
@@ -727,7 +730,7 @@ export function registerDesignerRoutes(
       assertExecutable(req, stored, candidates);
 
       const errors = kernel.applyWebArtifacts(candidates as unknown as AnyMeta[]);
-      const own = errors.find((e) => e.name === name);
+      const own = errors.find((e) => e.applyAborted || e.name === name);
       if (own) {
         // the new artifact is invalid — registry was rebuilt without it; report why
         lastErrors = errors;

@@ -4,7 +4,7 @@
 
 EmuFramework is a metadata-driven TypeScript framework for building and operating business applications. This repository contains the framework source, tests, container definitions, and release tooling. Installation guides, tutorials, usage instructions, and detailed reference material live in the separate [EmuFramework documentation repository](https://github.com/emu479p01/emu-framework-docs).
 
-Current framework version: **1.4.5**
+Current framework version: **1.4.6**
 
 ## What it provides
 
@@ -41,41 +41,42 @@ New framework releases use exactly three components: **`Major.Minor.Patch`**.
 The latest canonical English release note remains below because the release workflow copies this marked block into the GitHub Release. The [release-note archive](release-notes/README.md) contains historical notes and guidance for future releases.
 
 <!-- release-notes:start -->
-## PU — EmuFramework v1.4.5
+## PU — EmuFramework v1.4.6
 
 ### Summary
 
-This patch improves spreadsheet imports, record validation, archiving and sign-in reliability. Administrators can review existing data and access grants after upgrading.
+This patch improves sign-in protection, file imports and the reliability of exports, archiving and database updates.
 
 ### Improvements
 
-- Administrators can find records that need correction without blocking edits to unrelated fields.
-- Administrators can review remaining customization grants for non-administrators and clear sign-in lockouts.
+- The export dialog warns when a file will contain only the first portion of the results. PDF reports mark incomplete output.
+- Administrators can page through a cached validation report. Use `?refresh=1` on the first page after correcting data. Pass the first page’s `scanId` on later pages to detect another administrator’s refresh. Results expire after five minutes. If a later page returns HTTP 409, restart from the first page.
 
 ### Fixes
 
-- Spreadsheet imports preserve column positions and handle dates consistently. Exports protect text that spreadsheet software might interpret as a formula.
-- The server validates changed values and reports when a record disappeared before the update completed.
-- Restored records can be archived again. Archive and restore operations keep the catalog consistent with stored records.
-- Sign-in limits distinguish users sharing a proxy. This patch also updates attachment access checks, integration requests, backup handling and API error responses.
+- Data Entity CSV packages preserve spreadsheet-sensitive text on round trips. Imports handle Excel dates consistently and report invalid files more clearly.
+- Import jobs clean up temporary files. Archive operations check for concurrent edits.
+- Schema synchronization tracks managed indexes and reports the affected table when an update fails.
+- HTTP integrations preserve HEAD requests across 303 redirects.
+- Sign-in throttling and archive size checks have been strengthened.
 
 ### Breaking changes and migration
 
-No manual database migration is required. Existing records are not rewritten. Correct invalid values when editing the affected fields.
+Data Entity workbooks must name the main sheet `Header`. Rename the first sheet before importing older workbooks. On upgrade, declared indexes matching the previous framework SQL format are reconciled with current metadata. Check for duplicate values before adding unique constraints and review schema warnings at startup.
 
 ### Upgrade notes
 
-1. Back up the data and Designer databases together with file and archive storage. Preserve volume names and secrets.
-2. Update both Docker images to 1.4.5. For source installations use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
-3. Check trusted proxy settings, sign-in, customization grants and outbound integrations. Review any integration that relies on private network destinations before deploying.
+1. Back up the data and Designer databases, attachments and archive storage together.
+2. Upgrade both container images to 1.4.6. For source installations use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
+3. Verify trusted proxy settings and test a representative sign-in, import, export and archive cycle.
 
 ### Validation
 
-Run the release policy, type checks, automated tests, production builds and container smoke tests. Verify a representative import and an archive and restore cycle on a copy of your data.
+Run the release policy checks, type checks, automated tests and production builds. Test schema changes on a database copy before deployment.
 
 ### Known issues
 
-Existing scripts run with server privileges. Review stored code and limit administrator access. The updater still shares the application data volume.
+Custom indexes with the same name and exact SQL format as framework indexes cannot be distinguished automatically. Review such indexes before upgrading. Older CSV packages cannot distinguish a literal apostrophe before a formula from one added by the exporter.
 <!-- release-notes:end -->
 
 ## Repository structure

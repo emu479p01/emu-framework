@@ -110,7 +110,7 @@ describe('sign-in rate limit and lock', () => {
     const released = await signIn(second.app, 'admin', TEST_ADMIN_PASSWORD, '198.51.100.60');
     expect(released.statusCode).toBe(200);
     expect(released.headers['set-cookie']).toBeDefined();
-    expect(kernelOf(second.app).db.prepare('SELECT 1 FROM "FW_LoginLock"').get()).toBeUndefined();
+    expect(kernelOf(second.app).db.prepare('SELECT 1 FROM "FW_LoginLock" WHERE substr(username,1,5)<>\'acct|\'').get()).toBeUndefined();
   });
 
   it('keeps sign-in counters separate for case-distinct names', async () => {

@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import DatabaseCtor from 'better-sqlite3';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { MetadataRegistry, MetadataError, normalizeLegacyArtifact, syncSchema, validateMetadataArtifact, type MenuMeta, type TableMeta, type FormMeta, type ReportMeta } from '../src/index.js';
 import { TESTAPP_CustTable, salesStatusEnum, TESTAPP_SalesTable, testRegistry, testManifest } from './helpers.js';
 
@@ -295,6 +298,101 @@ describe('MetadataRegistry', () => {
 });
 
 describe('syncSchema', () => {
+  it('upgrades and removes managed indexes across file-backed restarts without dropping custom indexes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'emu-index-sync-'));
+    const file = join(dir, 'data.sqlite');
+    const registryFor = (fields: string[], unique = false) => {
+      const registry = new MetadataRegistry();
+      const table: TableMeta = { kind: 'table', name: 'A_Row', fields: [{ name: 'x', type: 'string' }, { name: 'y', type: 'string' }], indexes: fields.length ? [{ name: 'LookupIdx', fields, unique }] : [] };
+      registry.registerApp(testManifest('a'), [table]);
+      return registry;
+    };
+    const open = () => new DatabaseCtor(file);
+    try {
+      let db = open();
+      syncSchema(db, registryFor([]));
+      db.exec('DROP TABLE FW_ManagedIndex; CREATE INDEX IF NOT EXISTS "A_Row_LookupIdx" ON "A_Row" ("x")');
+      expect(syncSchema(db, registryFor(['x'])).indexErrors).toEqual([]);
+      db.exec(`INSERT INTO A_Row (x,y) VALUES ('same','one'), ('same','two'); CREATE INDEX "A_Row_CustomIdx" ON A_Row(y); CREATE INDEX "UserIndex" ON A_Row(x)`);
+      db.close();
+
+      db = open();
+      const moved = syncSchema(db, registryFor(['x', 'y']));
+      expect(moved.changedIndexes).toContain('A_Row_LookupIdx');
+      expect((db.prepare(`PRAGMA index_info("A_Row_LookupIdx")`).all() as { name: string }[]).map(c => c.name)).toEqual(['x', 'y']);
+      expect(db.prepare('SELECT count(*) AS n FROM A_Row').get()).toMatchObject({ n: 2 });
+      db.close();
+
+      db = open();
+      const conflict = syncSchema(db, registryFor(['x'], true));
+      expect(conflict.indexErrors).toHaveLength(1);
+      expect(conflict.indexErrors[0]).toMatchObject({ table: 'A_Row', name: 'A_Row_LookupIdx' });
+      expect((db.prepare(`PRAGMA index_info("A_Row_LookupIdx")`).all() as { name: string }[]).map(c => c.name)).toEqual(['x', 'y']);
+      db.prepare(`DELETE FROM A_Row WHERE y='two'`).run();
+      db.close();
+
+      db = open();
+      expect(syncSchema(db, registryFor(['x'], true)).indexErrors).toEqual([]);
+      expect((db.prepare(`PRAGMA index_list("A_Row")`).all() as { name: string; unique: number }[]).find(i => i.name === 'A_Row_LookupIdx')?.unique).toBe(1);
+      const removed = syncSchema(db, registryFor([]));
+      expect(removed.droppedIndexes).toContain('A_Row_LookupIdx');
+      const remaining = (db.prepare(`PRAGMA index_list("A_Row")`).all() as { name: string }[]).map(i => i.name);
+      expect(remaining).toContain('A_Row_CustomIdx');
+      expect(remaining).toContain('UserIndex');
+      syncSchema(db, registryFor(['x']));
+      db.exec('DROP INDEX A_Row_LookupIdx; CREATE INDEX A_Row_LookupIdx ON A_Row(x COLLATE NOCASE)');
+      expect(syncSchema(db, registryFor([])).droppedIndexes).toEqual([]);
+      expect(db.prepare("SELECT sql FROM sqlite_schema WHERE name='A_Row_LookupIdx'").get()).toMatchObject({ sql: expect.stringContaining('NOCASE') });
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('repairs a drifted 1.4.5 index on first sync and rolls back a conflicting unique change', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'emu-drift-'));
+    const file = join(dir, 'data.sqlite');
+    const registry = new MetadataRegistry();
+    registry.registerApp(testManifest('a'), [{
+      kind:'table', name:'A_Row', fields:[{name:'x',type:'string'}, {name:'y',type:'string'}],
+      indexes:[{name:'LookupIdx',fields:['y'],unique:true}],
+    }]);
+    const legacy = new DatabaseCtor(file);
+    legacy.exec(`CREATE TABLE "A_Row" (id INTEGER PRIMARY KEY, x TEXT, y TEXT);
+      CREATE INDEX IF NOT EXISTS "A_Row_LookupIdx" ON "A_Row" ("x", "y");
+      INSERT INTO A_Row(x,y) VALUES ('a','same'),('b','same')`);
+    legacy.close();
+    const db = new DatabaseCtor(file);
+    try {
+      const sql = () => db.prepare("SELECT sql FROM sqlite_schema WHERE name='A_Row_LookupIdx'").pluck().get();
+      const old = sql();
+      expect(syncSchema(db, registry).indexErrors[0]?.error).toMatch(/unique/i);
+      expect(sql()).toBe(old);
+      db.exec("UPDATE A_Row SET y='other' WHERE x='b'; DELETE FROM FW_ManagedIndex");
+      const result = syncSchema(db, registry);
+      expect(result.indexErrors).toEqual([]);
+      expect(result.changedIndexes).toEqual(['A_Row_LookupIdx']);
+      expect(sql()).toBe('CREATE UNIQUE INDEX "A_Row_LookupIdx" ON "A_Row" ("y")');
+      expect(db.prepare('SELECT definition FROM FW_ManagedIndex').pluck().get()).toBe(sql());
+      expect(syncSchema(db, registry).changedIndexes).toEqual([]);
+    } finally { db.close(); rmSync(dir,{recursive:true,force:true}); }
+  });
+
+  it('does not replace an unowned index even when its name matches a declaration', () => {
+    const db = new DatabaseCtor(':memory:');
+    const registry = (fields: string[], indexes: TableMeta['indexes'] = []) => {
+      const value = new MetadataRegistry();
+      value.registerApp(testManifest('a'), [{ kind: 'table', name: 'A_Row', fields: [{ name: 'x', type: 'string' }, { name: 'y', type: 'string' }], indexes }]);
+      return value;
+    };
+    syncSchema(db, registry([]));
+    db.exec(`CREATE INDEX "A_Row_LookupIdx" ON A_Row(y)`);
+    const result = syncSchema(db, registry([], [{ name: 'LookupIdx', fields: ['x'] }]));
+    expect(result.indexErrors).toHaveLength(1);
+    expect((db.prepare(`PRAGMA index_info("A_Row_LookupIdx")`).all() as { name: string }[]).map(c => c.name)).toEqual(['y']);
+    db.close();
+  });
+
   it('creates tables with system columns and indexes', () => {
     const db = new DatabaseCtor(':memory:');
     const result = syncSchema(db, testRegistry());

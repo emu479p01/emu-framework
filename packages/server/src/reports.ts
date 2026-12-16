@@ -1,4 +1,4 @@
-import { systemFieldMeta } from '@emu/core';
+import { systemFieldMeta, ValidationError } from '@emu/core';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { readFileSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
@@ -15,6 +15,9 @@ import { DEFAULT_REPORT_FONT, THAI_REPORT_FONT, pdfFontSupports, registerPdfFont
 // input), so it's safe to allow local-file resolution; remote URLs stay disabled.
 pdfMake.setLocalAccessPolicy(() => true);
 pdfMake.setUrlAccessPolicy(() => false);
+
+/** Rows rendered into one report PDF; a larger result is cut here and the document says so. */
+const REPORT_PDF_ROW_CAP = 1000;
 
 export interface ReportRouteDeps {
   userCtx: (req: FastifyRequest) => DataContext;
@@ -363,7 +366,7 @@ export function planReportPages(kernel: Kernel, ctx: DataContext, report: Report
     const headerHeight = visibleBandHeight(headers, 1, 1);
     const footerHeight = visibleBandHeight(footers, 1, 1);
     const bodyHeight = pageHeight - marginTop - marginBottom - headerHeight - footerHeight;
-    if (bodyHeight < 0) throw new Error(`Report '${report.name}' header and footer exceed the printable page height`);
+    if (bodyHeight < 0) throw new ValidationError(`Report '${report.name}' header and footer exceed the printable page height`);
     return [{ pageNumber: 1, headerHeight, footerHeight, bodyHeight, usedHeight: 0, units: [] }];
   }
 
@@ -375,13 +378,13 @@ export function planReportPages(kernel: Kernel, ctx: DataContext, report: Report
   }
   const failed = lastFailure.failedUnit ?? units[units.length - 1];
   const required = failed.kind === 'tablix' ? failed.headerHeight + failed.height : failed.height;
-  throw new Error(`Report '${report.name}' cannot fit ${failed.label} (requires ${required}pt, available ${lastFailure.available ?? 0}pt)`);
+  throw new ValidationError(`Report '${report.name}' cannot fit ${failed.label} (requires ${required}pt, available ${lastFailure.available ?? 0}pt)`);
 }
 
 /** Builds a deterministic, pre-paginated pdfmake document definition. */
 export function buildDocDefinition(kernel: Kernel, ctx: DataContext, report: ReportMeta, mainRows: ReportRow[]): Record<string, unknown> {
   const errors = validateReportLayout(report).filter((diagnostic) => diagnostic.severity === 'error');
-  if (errors.length) throw new Error(`Report layout is invalid: ${errors.map((diagnostic) => diagnostic.message).join('; ')}`);
+  if (errors.length) throw new ValidationError(`Report layout is invalid: ${errors.map((diagnostic) => diagnostic.message).join('; ')}`);
   const availableFonts = registerPdfFonts(kernel);
   const defaultFont = report.defaultFont && availableFonts.has(report.defaultFont) ? report.defaultFont : DEFAULT_REPORT_FONT;
   const table = kernel.registry.getTable(report.dataSource);
@@ -472,19 +475,26 @@ export function registerReportRoutes(app: FastifyInstance, kernel: Kernel, deps:
       }
 
       let mainRows: ReportRow[];
+      let truncated = false;
       if (req.query.id) {
         const rec = ctx.find(report.dataSource, Number(req.query.id));
         if (!rec) return reply.status(404).send({ error: 'Not found' });
         mainRows = [rec.toObject()];
       } else {
         const q = buildFilteredQuery(ctx, report.dataSource, { ...filters, sort: req.query.sort }, coerce);
-        q.limit(1000);
-        mainRows = q.toArray().map((r) => r.toObject());
+        // One extra row tells a capped document apart from one that has exactly the cap.
+        q.limit(REPORT_PDF_ROW_CAP + 1);
+        const fetched = q.toArray().map((r) => r.toObject());
+        truncated = fetched.length > REPORT_PDF_ROW_CAP;
+        mainRows = fetched.slice(0, REPORT_PDF_ROW_CAP);
       }
+      if (req.query.preflight === '1') return { truncated, cap: REPORT_PDF_ROW_CAP };
 
       const docDefinition = buildDocDefinition(kernel, ctx, report, mainRows);
+      if (truncated) (docDefinition.content as unknown[]).push({ text: 'Showing the first 1,000 rows', italics: true, margin: [0, 8, 0, 0] });
       const warnings = validateReportLayout(report).filter((diagnostic) => diagnostic.severity === 'warning');
       if (warnings.length) reply.header('X-Emu-Report-Warnings', String(warnings.length));
+      if (truncated) reply.header('X-Emu-Export-Truncated', String(REPORT_PDF_ROW_CAP));
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- our dynamic content tree isn't worth typing against pdfmake's Content union
       const buffer = await pdfMake.createPdf(docDefinition as any).getBuffer();
 

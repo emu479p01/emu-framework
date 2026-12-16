@@ -33,6 +33,21 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
 
 export type Row = { id: number; [field: string]: unknown };
 
+/**
+ * Asks an export route whether it would cap its rows (`?preflight=1` returns JSON, no file).
+ * Returns null when the answer is not usable, so the caller can fall back to the plain download.
+ */
+export async function exportPreflight(url: string): Promise<{ truncated: boolean; cap: number } | null> {
+  try {
+    const res = await fetch(`${url}${url.includes('?') ? '&' : '?'}preflight=1`, { credentials: 'same-origin' });
+    if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) return null;
+    const payload = (await res.json()) as { truncated?: unknown; cap?: unknown };
+    return typeof payload.truncated === 'boolean' && typeof payload.cap === 'number' ? { truncated: payload.truncated, cap: payload.cap } : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function requestForm<T>(url: string, form: FormData): Promise<T> {
   const res = await fetch(url, { method: 'POST', body: form, credentials: 'same-origin' });
   if (!res.ok) {
