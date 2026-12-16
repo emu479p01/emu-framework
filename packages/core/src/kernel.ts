@@ -500,6 +500,8 @@ export class Kernel {
     }
     const registryFinishedAt = performance.now();
     // Sync data DB for all tables EXCEPT FW_WebArtifact
+    let syncTableName = '';
+    let phase: 'table' | 'encrypted-field-migration' = 'table';
     try {
       const previousTables = this._registry.allTables();
       this.db.transaction(() => {
@@ -507,12 +509,17 @@ export class Kernel {
         for (const table of final.allTables()) {
           if (table.name === 'FW_WebArtifact') continue;
           if (previous.get(table.name) === JSON.stringify(table)) continue;
-          syncSchema(this.db, final, { onlyTable: table.name });
+          syncTableName = table.name;
+          const syncResult = syncSchema(this.db, final, { onlyTable: table.name });
+          for (const indexError of syncResult.indexErrors) {
+            errors.push({ kind: 'table', name: indexError.table, error: `index ${indexError.name}: ${indexError.error}` });
+          }
         }
+        phase = 'encrypted-field-migration';
         this.migrateEncryptedFields(previousTables, final.allTables());
       })();
     } catch (err) {
-      errors.push({ kind: 'table', name: 'encrypted-field-migration', error: err instanceof Error ? err.message : String(err) });
+      errors.push({ kind: 'table', name: phase === 'table' ? syncTableName : 'encrypted-field-migration', error: err instanceof Error ? err.message : String(err) });
       return errors;
     }
     // Sync designer DB for FW_WebArtifact only

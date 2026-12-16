@@ -41,6 +41,9 @@ const SYSTEM_COLUMNS_SQL = [
 export interface SyncResult {
   createdTables: string[];
   addedColumns: string[]; // "Table.column"
+  changedIndexes: string[];
+  droppedIndexes: string[];
+  indexErrors: { table: string; name: string; error: string }[];
 }
 
 export interface SyncOptions {
@@ -63,7 +66,8 @@ export function syncSchema(db: Database, registry: MetadataRegistry, options: Sy
     const collisions = columns.filter(column => Object.keys(SYSTEM_FIELD_ALIASES).some(alias => alias.toLowerCase() === column.name.toLowerCase()));
     if (collisions.length) throw new Error(table.name + ': reserved audit aliases collide with stored columns: ' + collisions.map(c => c.name).join(', '));
   }
-  const result: SyncResult = { createdTables: [], addedColumns: [] };
+  const result: SyncResult = { createdTables: [], addedColumns: [], changedIndexes: [], droppedIndexes: [], indexErrors: [] };
+  db.exec(`CREATE TABLE IF NOT EXISTS "FW_ManagedIndex" (tableName TEXT NOT NULL, indexName TEXT NOT NULL, PRIMARY KEY (tableName, indexName))`);
   for (const table of registry.allTables()) {
     if (options.onlyTable && table.name !== options.onlyTable) continue;
     syncTable(db, table, result);
@@ -102,11 +106,53 @@ function syncTable(db: Database, table: TableMeta, result: SyncResult): void {
     backfillUnsetBooleans(db, table);
   }
 
+  syncIndexes(db, table, result);
+}
+
+const quote = (identifier: string) => `"${identifier.replaceAll('"', '""')}"`;
+
+function syncIndexes(db: Database, table: TableMeta, result: SyncResult): void {
+  const declared = new Set<string>();
   for (const idx of table.indexes ?? []) {
-    const unique = idx.unique ? 'UNIQUE ' : '';
-    const cols = idx.fields.map((f) => `"${f}"`).join(', ');
-    db.exec(
-      `CREATE ${unique}INDEX IF NOT EXISTS "${table.name}_${idx.name}" ON "${table.name}" (${cols})`,
-    );
+    const name = `${table.name}_${idx.name}`;
+    declared.add(name);
+    const prior = db.prepare(`PRAGMA index_list(${quote(table.name)})`).all() as { name: string; unique: number; origin: string; partial: number }[];
+    const existing = prior.find((row) => row.name === name);
+    const actualColumns = existing
+      ? (db.prepare(`PRAGMA index_info(${quote(name)})`).all() as { name: string | null; seqno: number }[]).sort((a, b) => a.seqno - b.seqno).map((c) => c.name)
+      : [];
+    const matches = !!existing && existing.unique === Number(!!idx.unique) && existing.partial === 0 && JSON.stringify(actualColumns) === JSON.stringify(idx.fields);
+    const owned = !!db.prepare(`SELECT 1 FROM "FW_ManagedIndex" WHERE tableName = ? AND indexName = ?`).get(table.name, name);
+    if (!matches) {
+      try {
+        if (existing && !owned) throw new Error(`index ${name} exists but is not framework-managed`);
+        db.exec('SAVEPOINT sync_managed_index');
+        if (existing) db.exec(`DROP INDEX ${quote(name)}`);
+        db.exec(`CREATE ${idx.unique ? 'UNIQUE ' : ''}INDEX ${quote(name)} ON ${quote(table.name)} (${idx.fields.map(quote).join(', ')})`);
+        db.exec('RELEASE sync_managed_index');
+        if (existing) result.changedIndexes.push(name);
+      } catch (err) {
+        try { db.exec('ROLLBACK TO sync_managed_index'); db.exec('RELEASE sync_managed_index'); } catch { /* enclosing transaction may already have rolled back */ }
+        result.indexErrors.push({ table: table.name, name, error: err instanceof Error ? err.message : String(err) });
+        continue;
+      }
+    }
+    if (matches || !existing || owned) {
+      db.prepare(`INSERT OR IGNORE INTO "FW_ManagedIndex" (tableName, indexName) VALUES (?, ?)`).run(table.name, name);
+    }
+  }
+
+  const managed = db.prepare(`SELECT indexName FROM "FW_ManagedIndex" WHERE tableName = ?`).all(table.name) as { indexName: string }[];
+  for (const { indexName } of managed) {
+    if (declared.has(indexName)) continue;
+    const row = (db.prepare(`PRAGMA index_list(${quote(table.name)})`).all() as { name: string; origin: string; partial: number }[]).find((item) => item.name === indexName);
+    if (!row || row.origin !== 'c' || row.partial !== 0 || !indexName.startsWith(`${table.name}_`)) continue;
+    try {
+      db.exec(`DROP INDEX ${quote(indexName)}`);
+      db.prepare(`DELETE FROM "FW_ManagedIndex" WHERE tableName = ? AND indexName = ?`).run(table.name, indexName);
+      result.droppedIndexes.push(indexName);
+    } catch (err) {
+      result.indexErrors.push({ table: table.name, name: indexName, error: err instanceof Error ? err.message : String(err) });
+    }
   }
 }

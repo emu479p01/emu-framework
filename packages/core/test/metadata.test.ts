@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import DatabaseCtor from 'better-sqlite3';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { MetadataRegistry, MetadataError, normalizeLegacyArtifact, syncSchema, validateMetadataArtifact, type MenuMeta, type TableMeta, type FormMeta, type ReportMeta } from '../src/index.js';
 import { TESTAPP_CustTable, salesStatusEnum, TESTAPP_SalesTable, testRegistry, testManifest } from './helpers.js';
 
@@ -295,6 +298,66 @@ describe('MetadataRegistry', () => {
 });
 
 describe('syncSchema', () => {
+  it('upgrades and removes managed indexes across file-backed restarts without dropping custom indexes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'emu-index-sync-'));
+    const file = join(dir, 'data.sqlite');
+    const registryFor = (fields: string[], unique = false) => {
+      const registry = new MetadataRegistry();
+      const table: TableMeta = { kind: 'table', name: 'A_Row', fields: [{ name: 'x', type: 'string' }, { name: 'y', type: 'string' }], indexes: fields.length ? [{ name: 'LookupIdx', fields, unique }] : [] };
+      registry.registerApp(testManifest('a'), [table]);
+      return registry;
+    };
+    const open = () => new DatabaseCtor(file);
+    try {
+      let db = open();
+      syncSchema(db, registryFor(['x']));
+      db.exec(`INSERT INTO A_Row (x,y) VALUES ('same','one'), ('same','two'); CREATE INDEX "A_Row_CustomIdx" ON A_Row(y); CREATE INDEX "UserIndex" ON A_Row(x)`);
+      db.close();
+
+      db = open();
+      const moved = syncSchema(db, registryFor(['x', 'y']));
+      expect(moved.changedIndexes).toContain('A_Row_LookupIdx');
+      expect((db.prepare(`PRAGMA index_info("A_Row_LookupIdx")`).all() as { name: string }[]).map(c => c.name)).toEqual(['x', 'y']);
+      expect(db.prepare('SELECT count(*) AS n FROM A_Row').get()).toMatchObject({ n: 2 });
+      db.close();
+
+      db = open();
+      const conflict = syncSchema(db, registryFor(['x'], true));
+      expect(conflict.indexErrors).toHaveLength(1);
+      expect(conflict.indexErrors[0]).toMatchObject({ table: 'A_Row', name: 'A_Row_LookupIdx' });
+      expect((db.prepare(`PRAGMA index_info("A_Row_LookupIdx")`).all() as { name: string }[]).map(c => c.name)).toEqual(['x', 'y']);
+      db.prepare(`DELETE FROM A_Row WHERE y='two'`).run();
+      db.close();
+
+      db = open();
+      expect(syncSchema(db, registryFor(['x'], true)).indexErrors).toEqual([]);
+      expect((db.prepare(`PRAGMA index_list("A_Row")`).all() as { name: string; unique: number }[]).find(i => i.name === 'A_Row_LookupIdx')?.unique).toBe(1);
+      const removed = syncSchema(db, registryFor([]));
+      expect(removed.droppedIndexes).toContain('A_Row_LookupIdx');
+      const remaining = (db.prepare(`PRAGMA index_list("A_Row")`).all() as { name: string }[]).map(i => i.name);
+      expect(remaining).toContain('A_Row_CustomIdx');
+      expect(remaining).toContain('UserIndex');
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not replace an unowned index even when its name matches a declaration', () => {
+    const db = new DatabaseCtor(':memory:');
+    const registry = (fields: string[], indexes: TableMeta['indexes'] = []) => {
+      const value = new MetadataRegistry();
+      value.registerApp(testManifest('a'), [{ kind: 'table', name: 'A_Row', fields: [{ name: 'x', type: 'string' }, { name: 'y', type: 'string' }], indexes }]);
+      return value;
+    };
+    syncSchema(db, registry([]));
+    db.exec(`CREATE INDEX "A_Row_LookupIdx" ON A_Row(y)`);
+    const result = syncSchema(db, registry([], [{ name: 'LookupIdx', fields: ['x'] }]));
+    expect(result.indexErrors).toHaveLength(1);
+    expect((db.prepare(`PRAGMA index_info("A_Row_LookupIdx")`).all() as { name: string }[]).map(c => c.name)).toEqual(['y']);
+    db.close();
+  });
+
   it('creates tables with system columns and indexes', () => {
     const db = new DatabaseCtor(':memory:');
     const result = syncSchema(db, testRegistry());
