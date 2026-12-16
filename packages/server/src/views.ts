@@ -315,12 +315,13 @@ export function registerViewRoutes(app: FastifyInstance, kernel: Kernel, deps: V
   let validationCacheGeneration = 0;
   let validationCacheTimer: ReturnType<typeof setTimeout> | undefined;
   let validationGeneration = 0;
-  let validationInFlight: { registry: Kernel['registry']; promise: Promise<ValidationScan> } | null = null;
+  let validationInFlight: { registry: Kernel['registry']; promise: Promise<ValidationScan>; refresh?: Promise<ValidationScan> } | null = null;
   const dropValidationCache = () => {
     validationCache = null;
     clearTimeout(validationCacheTimer);
     validationCacheTimer = undefined;
   };
+  app.addHook('onClose', async () => { dropValidationCache(); });
   const keepValidationCache = (scan: ValidationScan, generation: number) => {
     dropValidationCache();
     validationCache = scan;
@@ -355,7 +356,11 @@ export function registerViewRoutes(app: FastifyInstance, kernel: Kernel, deps: V
     if (validationCache && !refresh) return Promise.resolve(validationCache);
     if (validationInFlight && !refresh) return validationInFlight.promise;
     // A refresh that arrives during a running scan may have been asked after that scan read some rows, so it runs again once that scan ends.
-    if (validationInFlight) return validationInFlight.promise.catch(() => undefined).then(() => validationScan(true, 0));
+    if (validationInFlight) {
+      // All refresh requests queued during this scan can share the next one.
+      validationInFlight.refresh ??= validationInFlight.promise.catch(() => undefined).then(() => validationScan(true, 0));
+      return validationInFlight.refresh;
+    }
     return startValidationScan(registry);
   };
 

@@ -107,11 +107,12 @@ describe('PU 1.4.6 data validation report (#59)', () => {
     let tick = Date.now();
     const spy = vi.spyOn(Date, 'now').mockImplementation(() => (tick += 1000));
     try {
-      const [first, second] = await Promise.all([report('?refresh=1'), report('?refresh=1')]);
+      const [first, second, third] = await Promise.all([report('?refresh=1'), report('?refresh=1'), report('?refresh=1')]);
       expect(first.statusCode, first.body).toBe(200);
       expect(second.statusCode, second.body).toBe(200);
       // The second request must not share the first request's scan, which may have read rows before it was asked.
       expect(second.json().scannedAt).not.toBe(first.json().scannedAt);
+      expect(third.json().scannedAt).toBe(second.json().scannedAt);
     } finally {
       spy.mockRestore();
     }
