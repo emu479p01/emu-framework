@@ -32,7 +32,9 @@ function worksheetRows(sheet: ExcelJS.Worksheet, meta: TableMeta): ObjectRow[] {
     const output = Object.fromEntries(columns.map(({ name, index: offset }) => {
       const value = normalizeCellValue(sheet.getRow(index).getCell(offset).value);
       // Preserve date-only semantics before the preview is serialized to JSON.
-      if (value instanceof Date && meta.fields.some((field) => field.name === name && field.type === 'date')) return [name, value.toISOString().slice(0, 10)];
+      if (value instanceof Date && meta.fields.some(field => field.name === name)) {
+        return [name, coerce(meta, name, value)];
+      }
       return [name, value];
     }));
     if (Object.values(output).some((value) => value !== null && value !== '')) rows.push(output);
@@ -130,11 +132,34 @@ function insertJob(kernel: Kernel, jobId: string, type: string, entityName: stri
 
 async function cleanupEntityJobs(kernel: Kernel, recoverRunning = false): Promise<void> {
   if (recoverRunning) kernel.db.prepare(`UPDATE "FW_DataJob" SET status='failed',error='interrupted',modifiedAt=CURRENT_TIMESTAMP WHERE type='entity-import' AND status='running'`).run();
-  const ownedPath = (path: string) => resolve(path).startsWith(`${resolve(jobsPath())}/`);
-  const old = kernel.db.prepare(`SELECT jobId,inputPath FROM "FW_DataJob" WHERE type='entity-import' AND status='staged' AND datetime(createdAt) < datetime('now','-24 hours')`).all() as Array<{ jobId: string; inputPath?: string }>;
-  for (const job of old) { if (job.inputPath && ownedPath(job.inputPath) && basename(job.inputPath) === `${job.jobId}.json`) await rm(job.inputPath, { force: true }); kernel.db.prepare(`UPDATE "FW_DataJob" SET status='expired',inputPath=NULL,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?`).run(job.jobId); }
-  const stale = kernel.db.prepare(`SELECT jobId,resultPath FROM "FW_DataJob" WHERE type='entity-import' AND resultPath IS NOT NULL`).all() as Array<{ jobId: string; resultPath: string }>;
-  for (const job of stale) { try { if (!ownedPath(job.resultPath) || basename(job.resultPath) !== `${job.jobId}-errors.csv`) continue; if (Date.now() - (await stat(job.resultPath)).mtimeMs > 7 * 86400000) { await rm(job.resultPath, { force: true }); kernel.db.prepare('UPDATE "FW_DataJob" SET resultPath=NULL WHERE jobId=?').run(job.jobId); } } catch { kernel.db.prepare('UPDATE "FW_DataJob" SET resultPath=NULL WHERE jobId=?').run(job.jobId); } }
+  const db = kernel.db;
+  // Claim expired previews before any await so a concurrent commit cannot start using their files.
+  db.prepare(`UPDATE FW_DataJob SET status='expired',modifiedAt=CURRENT_TIMESTAMP
+    WHERE type='entity-import' AND status='staged' AND datetime(createdAt) < datetime('now','-24 hours')`).run();
+  const jobs = db.prepare(`SELECT jobId,inputPath,resultPath FROM FW_DataJob
+    WHERE type='entity-import' AND status IN ('expired','failed','completed')
+    AND (inputPath IS NOT NULL OR resultPath IS NOT NULL)`).all() as Array<{jobId:string; inputPath:string|null; resultPath:string|null}>;
+  for (const job of jobs) {
+    for (const column of ['inputPath', 'resultPath'] as const) {
+      const path = job[column];
+      const suffix = column === 'inputPath' ? '.json' : '-errors.csv';
+      if (!path || !isJobPath(path, job.jobId, suffix)) continue;
+      try {
+        if (column === 'resultPath' && Date.now() - (await stat(path)).mtimeMs <= 7 * 86400000) continue;
+        await rm(path, { force: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.warn('Cannot remove data job file', job.jobId);
+          continue;
+        }
+      }
+      db.prepare(`UPDATE FW_DataJob SET ${column}=NULL WHERE jobId=? AND ${column}=?`).run(job.jobId, path);
+    }
+  }
+}
+
+function isJobPath(path: string, id: string, suffix: string): boolean {
+  return /^[a-z0-9-]+$/i.test(id) && resolve(path) === resolve(jobsPath(), id + suffix);
 }
 
 export function registerDataEntityRoutes(app: FastifyInstance, kernel: Kernel, deps: { userCtx: (request: FastifyRequest) => DataContext }): void {
@@ -179,7 +204,7 @@ export function registerDataEntityRoutes(app: FastifyInstance, kernel: Kernel, d
   app.post<{ Params: { name: string }; Body: { previewId?: string } }>('/api/data-entities/:name/import/commit', async (request, reply) => {
     const entity = kernel.registry.getDataEntity(request.params.name); const ctx = deps.userCtx(request); assertPermission(ctx, entity, 'write');
     const row = kernel.db.prepare('SELECT * FROM "FW_DataJob" WHERE jobId=? AND type=? AND entityName=?').get(request.body?.previewId, 'entity-import', entity.name) as { inputPath?: string; requestedBy: string; status: string } | undefined;
-    if (!row || row.requestedBy !== ctx.session.user || row.status !== 'staged' || !row.inputPath) return reply.status(410).send({ error: 'Import preview is unavailable' });
+    if (!row || row.requestedBy !== ctx.session.user || row.status !== 'staged' || !row.inputPath || !isJobPath(row.inputPath, request.body.previewId!, '.json')) return reply.status(410).send({ error: 'Import preview is unavailable' });
     const claimed = kernel.db.prepare("UPDATE \"FW_DataJob\" SET status='running',modifiedAt=CURRENT_TIMESTAMP WHERE jobId=? AND status='staged'").run(request.body.previewId);
     if (claimed.changes !== 1) return reply.status(410).send({ error: 'Import preview is unavailable' });
     try {
@@ -194,12 +219,17 @@ export function registerDataEntityRoutes(app: FastifyInstance, kernel: Kernel, d
     } catch (error) {
       kernel.db.prepare("UPDATE \"FW_DataJob\" SET status='failed',error=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?").run(error instanceof Error ? error.message : String(error), request.body.previewId);
       throw error;
-    } finally { await rm(row.inputPath, { force: true }); kernel.db.prepare('UPDATE "FW_DataJob" SET inputPath=NULL WHERE jobId=?').run(request.body.previewId); }
+    } finally {
+      try {
+        await rm(row.inputPath, { force: true });
+        kernel.db.prepare('UPDATE "FW_DataJob" SET inputPath=NULL WHERE jobId=?').run(request.body.previewId);
+      } catch (err) { app.log.warn({ err }, 'Data job cleanup deferred'); }
+    }
   });
 
   app.get<{ Params: { jobId: string } }>('/api/data-entities/jobs/:jobId/errors', async (request, reply) => {
     const ctx = deps.userCtx(request); const row = kernel.db.prepare('SELECT requestedBy,resultPath FROM "FW_DataJob" WHERE jobId=?').get(request.params.jobId) as { requestedBy: string; resultPath?: string } | undefined;
-    if (!row || row.requestedBy !== ctx.session.user || !row.resultPath) return reply.status(404).send({ error: 'Error file was not found' });
+    if (!row || row.requestedBy !== ctx.session.user || !row.resultPath || !isJobPath(row.resultPath, request.params.jobId, '-errors.csv')) return reply.status(404).send({ error: 'Error file was not found' });
     reply.header('Content-Type', 'text/csv; charset=utf-8'); reply.header('Content-Disposition', `attachment; filename="${request.params.jobId}-errors.csv"`); return reply.send(await readFile(row.resultPath));
   });
 }

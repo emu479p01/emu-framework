@@ -5,7 +5,7 @@ function zipError(message: string, statusCode = 400): Error { return Object.assi
 
 /** Inflate entries incrementally and stop as soon as actual output crosses a limit. */
 export function unzipWithLimits(buf: Uint8Array, limits: ZipLimits): Record<string, Uint8Array> {
-  const names = new Set<string>(); const files: Record<string, Uint8Array> = {};
+  const names = new Set<string>(); const files: Record<string, Uint8Array> = Object.create(null);
   let entries = 0; let total = 0; let failure: Error | undefined;
   const stream = new Unzip((file) => {
     if (failure) return;

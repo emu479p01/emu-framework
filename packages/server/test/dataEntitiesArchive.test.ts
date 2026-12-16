@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import ExcelJS from 'exceljs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -45,4 +47,57 @@ describe('document Data Entities and archive',()=>{
     const restored=await app.inject({method:'POST',url:`/api/system/archive/documents/${archiveId}/restore`,headers:auth});expect(restored.json()).toMatchObject({restored:true,inserted:1,linesInserted:1});
     const collision=await app.inject({method:'POST',url:`/api/system/archive/documents/${archiveId}/restore`,headers:auth});expect(collision.statusCode).toBe(409);expect(collision.json().skipped).toBe(true);
   });
+  const base = '/api/data-entities/ERP_SalesOrderEntity';
+  async function previewFile(name: string, bytes: Buffer) {
+    const file = upload(name, 'application/octet-stream', bytes);
+    return app.inject({ method: 'POST', url: base + '/import/preview', headers: { ...auth, ...file.headers }, payload: file.payload });
+  }
+  function commitJob(previewId: string) {
+    return app.inject({method:'POST', url: base + '/import/commit', headers:auth, payload:{previewId}});
+  }
+  it('round trips escaped business keys once and removes completed and failed previews', async () => {
+    const db = kernel.db;
+    const setKey = db.prepare('UPDATE ERP_SalesTable SET salesId=?');
+    setKey.run('=original');
+    try {
+      const exported = await app.inject({url:base + '/export?format=csv',headers:auth});
+      for (const broken of [false, true]) {
+        const preview = await previewFile('orders.zip', exported.rawPayload);
+        expect(preview.json().sample[0].salesId).toBe('=original');
+        const id = preview.json().previewId;
+        const job = () => db.prepare('SELECT status,inputPath FROM FW_DataJob WHERE jobId=?').get(id) as {inputPath:string; status:string};
+        const path = job().inputPath;
+        if (broken) await writeFile(path, 'invalid JSON');
+        const result = await commitJob(id);
+        if (broken) expect(result.statusCode).toBe(500);
+        else expect(result.json()).toMatchObject({inserted:0,updated:1,failed:0,linesUpdated:1});
+        expect(job()).toEqual({status:broken ? 'failed':'completed',inputPath:null});
+        expect(existsSync(path)).toBe(false);
+        expect((await commitJob(id)).statusCode).toBe(410);
+      }
+    } finally { setKey.run('ENT-SO'); }
+  });
+
+  it('converts a spreadsheet date before staging text and rejects dates in numeric cells', async () => {
+    const book = new ExcelJS.Workbook();
+    const sheet = book.addWorksheet('Header');
+    sheet.addRow(['salesId','totalAmount']);
+    const date = new Date('2025-10-12T00:00:00Z');
+    sheet.addRow([date, 1]);
+    const preview = () => book.xlsx.writeBuffer().then(bytes => previewFile('orders.xlsx', Buffer.from(bytes)));
+    expect((await preview()).json().sample[0].salesId).toBe('2025-10-12');
+    sheet.getCell('B2').value = date;
+    expect((await preview()).statusCode).toBe(422);
+  });
+
+  it('reports the export cap and truncation before generating the package', async () => {
+    const db = kernel.db;
+    db.exec('SAVEPOINT cap_test');
+    try {
+      db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+        INSERT INTO ERP_SalesTable(salesId) SELECT 'TEMP-'||i FROM n`);
+      const res = await app.inject({url:base + '/export?preflight=1',headers:auth});
+      expect(res.json()).toEqual({ truncated:true, cap:50000 });
+    } finally { db.exec('ROLLBACK TO cap_test; RELEASE cap_test'); }
+  }, 30000);
 });
