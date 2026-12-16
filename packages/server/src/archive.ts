@@ -111,7 +111,7 @@ function documentFingerprint(kernel: Kernel, entity: DataEntityMeta, id: number)
   const lines = (entity.lines ?? []).map((source) => kernel.db.prepare(`SELECT * FROM "${source.table}" WHERE "${source.parentReference}"=? ORDER BY id`).all(id) as Array<{ id: number }>);
   const lineIds = lines.map((rows) => rows.map((row) => row.id));
   const parents = [{ table: entity.rootTable, ids: [id] }, ...(entity.lines ?? []).map((source, index) => ({ table: source.table, ids: lineIds[index]! }))];
-  const attachments = parents.flatMap((parent) => parent.ids.flatMap((parentId) => kernel.db.prepare('SELECT id FROM "FW_Attachment" WHERE parentTable=? AND parentId=? ORDER BY id').all(parent.table, parentId)));
+  const attachments = parents.flatMap((parent) => parent.ids.flatMap((parentId) => kernel.db.prepare('SELECT * FROM "FW_Attachment" WHERE parentTable=? AND parentId=? ORDER BY id').all(parent.table, parentId)));
   return { value: JSON.stringify([header ?? null, lines, attachments]), lineIds };
 }
 class ChangedDuringArchive extends Error {
@@ -133,7 +133,7 @@ async function archiveBatch(kernel: Kernel, entity: DataEntityMeta, policy: Reco
         if (catalog.prepare('SELECT 1 FROM documents WHERE entityName=? AND businessKey=? AND restoredAt IS NULL').get(entity.name, keyText)) throw new Error('Document is already archived');
         // Earlier documents in this batch awaited file writes: read this one again, together with its fingerprint.
         const current = ctx.select(entity.rootTable).where('id', '=', candidate.id!).where(dateField, '<=', cutoff(ageDays)).firstOnly();
-        if (!current) throw new ChangedDuringArchive();
+        if (!current || entity.businessKey.some(field => current.get(field) !== candidate.get(field))) throw new ChangedDuringArchive();
         header = current;
         const fingerprint = documentFingerprint(kernel, entity, header.id!);
         const lines: Record<string, Record<string, unknown>[]> = {}; const parents = [{ table: entity.rootTable, id: header.id! }];
