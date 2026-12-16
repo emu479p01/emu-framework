@@ -1,5 +1,6 @@
+import { zipSync, strToU8 } from 'fflate';
 import { existsSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { utimes, writeFile } from 'node:fs/promises';
 import ExcelJS from 'exceljs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -100,4 +101,58 @@ describe('document Data Entities and archive',()=>{
       expect(res.json()).toEqual({ truncated:true, cap:50000 });
     } finally { db.exec('ROLLBACK TO cap_test; RELEASE cap_test'); }
   }, 30000);
+
+  it('uses the root business key type on both sheets even when the line foreign key is numeric', async () => {
+    const exported = await app.inject({url:base + '/export?format=xlsx', headers:auth});
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load(exported.rawPayload as unknown as ArrayBuffer);
+    for (const name of ['Header','Lines']) {
+      const sheet = book.getWorksheet(name)!;
+      const column = (sheet.getRow(1).values as unknown[]).indexOf('salesId');
+      sheet.getRow(2).getCell(column).value = new Date('2026-01-01T00:00:00Z');
+    }
+    const preview = await previewFile('orders.xlsx', Buffer.from(await book.xlsx.writeBuffer()));
+    expect(preview.statusCode).toBe(200);
+    expect(preview.json().sample[0].salesId).toBe('2026-01-01');
+    const result = await commitJob(preview.json().previewId);
+    expect(result.json()).toMatchObject({inserted:1, linesInserted:1, failed:0});
+  });
+
+  it('returns client errors for malformed or oversized previews', async () => {
+    const book = new ExcelJS.Workbook();
+    book.addWorksheet('Lines');
+    const missing = await previewFile('orders.xlsx', Buffer.from(await book.xlsx.writeBuffer()));
+    expect(missing.statusCode).toBe(422);
+    expect(missing.json().error).toContain('Header');
+    expect((await previewFile('orders.xls',Buffer.from('abc'))).statusCode).toBe(415);
+    expect((await previewFile('orders.xlsx',Buffer.from('abc'))).statusCode).toBe(400);
+    const manifest = (data:Uint8Array) => previewFile('orders.zip',Buffer.from(zipSync({'manifest.json':data})));
+    expect((await manifest(strToU8('{}'))).statusCode).toBe(400);
+    expect((await manifest(new Uint8Array(1024*1024+1))).statusCode).toBe(413);
+  });
+
+  it('recovers interrupted jobs, expires old previews and removes only old error files at startup', async () => {
+    const restarted = buildServer({setupCode: TEST_SETUP_CODE});
+    const db = (restarted as FastifyInstance & {kernel: Kernel}).kernel.db;
+    const jobs = join(root, 'data-jobs');
+    const old = new Date(Date.now() - 8 * 86400000);
+    try {
+      for (const [id,status] of [['job1','running'],['job2','staged'],['job3','completed']] as const) {
+        const input = join(jobs,id+'.json');
+        const result = join(jobs,id+'-errors.csv');
+        await writeFile(input, '{}');
+        await writeFile(result, 'error');
+        if (id === 'job3') await utimes(result, old, old);
+        db.prepare(`INSERT INTO FW_DataJob(jobId,type,status,createdAt,inputPath,resultPath,requestedBy)
+          VALUES(?,'entity-import',?,?,?,?, 'admin')`).run(id,status,old.toISOString(),input,result);
+      }
+      await restarted.ready();
+      expect(db.prepare('SELECT status,inputPath FROM FW_DataJob ORDER BY jobId').all()).toEqual(
+        ['failed','expired','completed'].map(status => ({status,inputPath:null})));
+      for (const id of ['job1','job2','job3']) {
+        expect(existsSync(join(jobs,id+'.json'))).toBe(false);
+        expect(existsSync(join(jobs,id+'-errors.csv'))).toBe(id !== 'job3');
+      }
+    } finally { await restarted.close(); }
+  });
 });

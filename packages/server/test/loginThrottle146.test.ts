@@ -99,6 +99,17 @@ describe('PU 1.4.6 sign-in throttles (S3, S4)', { timeout: 30_000 }, () => {
     expect((await signIn(app, TEST_ADMIN_PASSWORD, '198.51.100.99')).statusCode).toBe(200);
   });
 
+  it('lets only a remembered browser sign in through a busy shared proxy', async () => {
+    const { app } = await boot();
+    const ip = '10.1.1.1';
+    const device = deviceCookie(await signIn(app, TEST_ADMIN_PASSWORD, ip, browser));
+    for (let i = 0; i < 5; i++) await signIn(app, WRONG, ip);
+    expect((await signIn(app, TEST_ADMIN_PASSWORD, ip)).statusCode).toBe(401);
+    for (let i = 0; i < 4; i++) await signIn(app, WRONG, ip);
+    expect((await signIn(app, TEST_ADMIN_PASSWORD, ip)).statusCode).toBe(429);
+    expect((await signIn(app, TEST_ADMIN_PASSWORD, ip, device)).statusCode).toBe(200);
+  });
+
   it('gives a shared untrusted proxy address a short throttle instead of a 15-minute lock, and warns once', async () => {
     const { app } = await boot();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);

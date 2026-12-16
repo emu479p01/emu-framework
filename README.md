@@ -62,7 +62,7 @@ This patch improves sign-in protection, file imports and the reliability of expo
 
 ### Breaking changes and migration
 
-No manual migration is required. On the first upgrade, keep existing index declarations unchanged so the framework can recognize matching indexes. Review schema warnings before changing index definitions.
+Data Entity workbooks must name the main sheet `Header`. Rename the first sheet before importing older workbooks. On the first upgrade, keep existing index declarations unchanged so the framework can recognize matching indexes. Review schema warnings before changing index definitions.
 
 ### Upgrade notes
 

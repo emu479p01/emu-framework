@@ -113,7 +113,7 @@ function pruneLoginTrust(db: SqliteHandle, now: number): void {
   db.prepare('DELETE FROM "FW_LoginTrust" WHERE lastSuccessAt < ?').run(new Date(now - LOGIN_TRUST_MS).toISOString());
 }
 
-function isTrustedDevice(db: SqliteHandle, username: string, deviceToken: string | undefined, now: number): boolean {
+export function isTrustedDevice(db: SqliteHandle, username: string, deviceToken: string | undefined, now: number): boolean {
   if (!deviceToken) return false;
   return Boolean(db.prepare('SELECT 1 FROM "FW_LoginTrust" WHERE key=? AND lastSuccessAt >= ?')
     .get(trustKey(username, deviceToken), new Date(now - LOGIN_TRUST_MS).toISOString()));
@@ -145,8 +145,10 @@ export interface LoginAttemptOptions { throttlePair?: boolean; deviceToken?: str
 /** HTTP sign-ins are checked per client address and, unless the browser is trusted, per account. */
 export function activeLoginLock(db: SqliteHandle, username: string, now: number = Date.now(), ip?: string, options: LoginAttemptOptions = {}): string | null {
   if (ip === undefined) return lockedUntilOf(db, loginLockKey(username), now);
+  const trusted = isTrustedDevice(db, username, options.deviceToken, now);
+  if (trusted && options.throttlePair) return null;
   return lockedUntilOf(db, pairKey(username, ip), now)
-    ?? (isTrustedDevice(db, username, options.deviceToken, now) ? null : lockedUntilOf(db, accountKey(username), now));
+    ?? (trusted ? null : lockedUntilOf(db, accountKey(username), now));
 }
 
 /** `delayFor` returns how long to block after the given number of failures (0 = not at all). */

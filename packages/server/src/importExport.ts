@@ -5,7 +5,7 @@ import { stringify as stringifyCsvSync } from 'csv-stringify/sync';
 import { validateXlsxZip } from './zipLimits.js';
 import { ENCRYPTED_FIELD_MASK, SecurityError, type DataContext, type FieldValue, type Kernel, type TableMeta } from '@emu/core';
 
-/** Rows beyond this are silently truncated on export — a safety cap, not an expected ceiling. */
+/** Rows beyond this are reported as truncated on export — a safety cap, not an expected ceiling. */
 const EXPORT_ROW_CAP = 50_000;
 
 export interface ImportExportDeps {
@@ -28,7 +28,7 @@ export function buildFilteredQuery(
     if (key.startsWith('filter.') && value !== undefined) {
       const [field, operator = 'eq'] = key.slice('filter.'.length).split('.');
       const sqlOp = ({ eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=', contains: 'LIKE' } as const)[operator];
-      if (!sqlOp) throw new Error(`Unsupported filter operator '${operator}'`);
+      if (!sqlOp) throw Object.assign(new Error(`Unsupported filter operator '${operator}'`), { statusCode: 400 });
       q.where(field, sqlOp, operator === 'contains' ? `%${value.replace(/[\\%_]/g, '\\$&')}%` : coerce(tableName, field, value));
     }
   }
@@ -61,14 +61,18 @@ function formatExportCell(kernel: Kernel, table: TableMeta, fieldName: string, v
 
 export function safeCsvCell<T>(value: T): T | string {
   if (typeof value !== 'string') return value;
-  return /^[\s]*[=+\-@']/.test(value) ? `'${value}` : value;
+  return /^\s*[=+\-@]/.test(value) ? `'${value}` : value;
+}
+
+export function safeEntityCsvCell(value: unknown): unknown {
+  return typeof value === 'string' && /^\s*'/.test(value) ? "'" + value : safeCsvCell(value);
 }
 
 /** Legacy packages lack cellEscape; an apostrophe before a formula is ambiguous and is removed for compatibility. */
 export function unescapeCsvCell(value: unknown, escapeFlag?: string): unknown {
   if (typeof value !== 'string' || !value.startsWith("'")) return value;
   const rest = value.slice(1);
-  return escapeFlag === 'apostrophe-v1' ? (rest.startsWith("'") || /^\s*[=+\-@]/.test(rest) ? rest : value) : (/^\s*[=+\-@]/.test(rest) ? rest : value);
+  return escapeFlag === 'apostrophe-v1' ? (/^\s*'/.test(rest) || /^\s*[=+\-@]/.test(rest) ? rest : value) : (/^\s*[=+\-@]/.test(rest) ? rest : value);
 }
 
 interface ParsedFile {
@@ -144,7 +148,7 @@ function coerceImportValue(table: TableMeta, fieldName: string, raw: unknown): F
   if (raw instanceof Date) {
     if (field.type === 'string' || !['date', 'datetime'].includes(field.type)) {
       if (field.type === 'string') return raw.getUTCHours() === 0 && raw.getUTCMinutes() === 0 && raw.getUTCSeconds() === 0 && raw.getUTCMilliseconds() === 0 ? raw.toISOString().slice(0, 10) : raw.toISOString();
-      throw Object.assign(new Error(`${table.name}.${fieldName} expects a number, got a date`), { statusCode: 422 });
+      throw Object.assign(new Error(`${table.name}.${fieldName} expects ${field.type}, got a date`), { statusCode: 422 });
     }
   }
   if (field.type === 'date' && raw instanceof Date) return raw.toISOString().slice(0, 10);

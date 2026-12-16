@@ -1,4 +1,4 @@
-import { systemFieldMeta } from '@emu/core';
+import { systemFieldMeta, ValidationError } from '@emu/core';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { readFileSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
@@ -366,7 +366,7 @@ export function planReportPages(kernel: Kernel, ctx: DataContext, report: Report
     const headerHeight = visibleBandHeight(headers, 1, 1);
     const footerHeight = visibleBandHeight(footers, 1, 1);
     const bodyHeight = pageHeight - marginTop - marginBottom - headerHeight - footerHeight;
-    if (bodyHeight < 0) throw new Error(`Report '${report.name}' header and footer exceed the printable page height`);
+    if (bodyHeight < 0) throw new ValidationError(`Report '${report.name}' header and footer exceed the printable page height`);
     return [{ pageNumber: 1, headerHeight, footerHeight, bodyHeight, usedHeight: 0, units: [] }];
   }
 
@@ -378,13 +378,13 @@ export function planReportPages(kernel: Kernel, ctx: DataContext, report: Report
   }
   const failed = lastFailure.failedUnit ?? units[units.length - 1];
   const required = failed.kind === 'tablix' ? failed.headerHeight + failed.height : failed.height;
-  throw new Error(`Report '${report.name}' cannot fit ${failed.label} (requires ${required}pt, available ${lastFailure.available ?? 0}pt)`);
+  throw new ValidationError(`Report '${report.name}' cannot fit ${failed.label} (requires ${required}pt, available ${lastFailure.available ?? 0}pt)`);
 }
 
 /** Builds a deterministic, pre-paginated pdfmake document definition. */
 export function buildDocDefinition(kernel: Kernel, ctx: DataContext, report: ReportMeta, mainRows: ReportRow[]): Record<string, unknown> {
   const errors = validateReportLayout(report).filter((diagnostic) => diagnostic.severity === 'error');
-  if (errors.length) throw new Error(`Report layout is invalid: ${errors.map((diagnostic) => diagnostic.message).join('; ')}`);
+  if (errors.length) throw new ValidationError(`Report layout is invalid: ${errors.map((diagnostic) => diagnostic.message).join('; ')}`);
   const availableFonts = registerPdfFonts(kernel);
   const defaultFont = report.defaultFont && availableFonts.has(report.defaultFont) ? report.defaultFont : DEFAULT_REPORT_FONT;
   const table = kernel.registry.getTable(report.dataSource);

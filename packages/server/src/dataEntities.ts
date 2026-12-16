@@ -1,4 +1,4 @@
-import { normalizeCellValue, safeCsvCell, unescapeCsvCell } from './importExport.js';
+import { normalizeCellValue, safeEntityCsvCell, safeCsvCell, unescapeCsvCell } from './importExport.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
@@ -22,7 +22,7 @@ function fields(meta: TableMeta, names: string[]): string[] {
   const allowed = new Set(meta.fields.filter((field) => !field.encrypted).map((field) => field.name));
   return names.filter((name) => allowed.has(name));
 }
-function worksheetRows(sheet: ExcelJS.Worksheet, meta: TableMeta): ObjectRow[] {
+function worksheetRows(sheet: ExcelJS.Worksheet, meta: TableMeta, parent?: { root: TableMeta; keys: readonly string[] }): ObjectRow[] {
   const columns: Array<{ name: string; index: number }> = []; sheet.getRow(1).eachCell((value, index) => {
     const name = String(normalizeCellValue(value.value) ?? '').trim();
     if (name) columns.push({ name, index });
@@ -32,8 +32,9 @@ function worksheetRows(sheet: ExcelJS.Worksheet, meta: TableMeta): ObjectRow[] {
     const output = Object.fromEntries(columns.map(({ name, index: offset }) => {
       const value = normalizeCellValue(sheet.getRow(index).getCell(offset).value);
       // Preserve date-only semantics before the preview is serialized to JSON.
-      if (value instanceof Date && meta.fields.some(field => field.name === name)) {
-        return [name, coerce(meta, name, value)];
+      const owner = parent?.keys.includes(name) ? parent.root : meta;
+      if (value instanceof Date && owner.fields.some(field => field.name === name)) {
+        return [name, coerce(owner, name, value)];
       }
       return [name, value];
     }));
@@ -52,7 +53,7 @@ async function parseEntityFile(kernel: Kernel, filename: string, buffer: Buffer,
     let workbook: ExcelJS.Workbook; try { workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(buffer as unknown as ArrayBuffer); } catch { throw Object.assign(new Error('Not a valid .xlsx workbook'), { statusCode: 400 }); }
     const root = workbook.getWorksheet('Header');
     if (!root) throw Object.assign(new Error('Workbook is missing the Header sheet'), { statusCode: 422 });
-    return { entity: entity.name, root: worksheetRows(root, table(kernel, entity.rootTable)), lines: Object.fromEntries((entity.lines ?? []).map((line) => [line.name, workbook.getWorksheet(line.name) ? worksheetRows(workbook.getWorksheet(line.name)!, table(kernel, line.table)) : []])) };
+    return { entity: entity.name, root: worksheetRows(root, table(kernel, entity.rootTable)), lines: Object.fromEntries((entity.lines ?? []).map((line) => [line.name, workbook.getWorksheet(line.name) ? worksheetRows(workbook.getWorksheet(line.name)!, table(kernel, line.table), { root: table(kernel, entity.rootTable), keys: entity.businessKey }) : []])) };
   }
   if (extension !== '.zip') throw Object.assign(new Error('Data Entity imports accept .xlsx or manifest CSV .zip files'), { statusCode: 415 });
   const files = unzipWithLimits(buffer, { maxEntries: 64, maxEntryBytes: 512 * 1024 * 1024, entryLimit: (name) => name === 'manifest.json' ? 1024 * 1024 : 512 * 1024 * 1024, maxTotalBytes: 512 * 1024 * 1024, accept: (name) => name === 'manifest.json' || name.endsWith('.csv') });
@@ -74,7 +75,7 @@ function coerce(meta: TableMeta, fieldName: string, raw: unknown): FieldValue {
   if (!field) throw new ValidationError(`${meta.name}: unknown field '${fieldName}'`);
   if (raw instanceof Date) {
     if (field.type === 'string') return raw.getUTCHours() === 0 && raw.getUTCMinutes() === 0 && raw.getUTCSeconds() === 0 && raw.getUTCMilliseconds() === 0 ? raw.toISOString().slice(0, 10) : raw.toISOString();
-    if (!['date', 'datetime'].includes(field.type)) throw new ValidationError(`${meta.name}.${fieldName} expects a number, got a date`);
+    if (!['date', 'datetime'].includes(field.type)) throw new ValidationError(`${meta.name}.${fieldName} expects ${field.type}, got a date`);
   }
   if (field.type === 'date' && raw instanceof Date) return raw.toISOString().slice(0, 10);
   if (field.type === 'datetime' && raw instanceof Date) return raw.toISOString();
@@ -182,7 +183,7 @@ export function registerDataEntityRoutes(app: FastifyInstance, kernel: Kernel, d
     }
     if (request.query.format === 'csv') {
       const payload: Record<string, Uint8Array> = {}; const sources: Array<{ name: string; file: string }> = [];
-      const add = (name: string, rows: ObjectRow[], columns: string[]) => { const file = `${name}.csv`; sources.push({ name, file }); payload[file] = new TextEncoder().encode('﻿' + stringifyCsv([columns.map(safeCsvCell), ...rows.map((row) => columns.map((column) => safeCsvCell(row[column])))])); };
+      const add = (name: string, rows: ObjectRow[], columns: string[]) => { const file = `${name}.csv`; sources.push({ name, file }); payload[file] = new TextEncoder().encode('﻿' + stringifyCsv([columns.map(safeCsvCell), ...rows.map((row) => columns.map((column) => safeEntityCsvCell(row[column])))])); };
       add('Header', headerRows, fields(rootMeta, entity.fields));
       for (const source of entity.lines ?? []) add(source.name, lineRows[source.name]!, [...entity.businessKey, ...fields(table(kernel, source.table), source.fields)]);
       payload['manifest.json'] = new TextEncoder().encode(JSON.stringify({ format: ENTITY_FORMAT, schemaVersion: 1, cellEscape: 'apostrophe-v1', entity: entity.name, exportedAt: new Date().toISOString(), sources }, null, 2));

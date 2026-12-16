@@ -196,14 +196,15 @@ export function registerArchiveRoutes(app: FastifyInstance, kernel: Kernel, requ
       const policies = kernel.db.prepare('SELECT * FROM "FW_ArchivePolicy" WHERE enabled=1').all() as Record<string, unknown>[];
       for (const policy of policies) {
         if (!archiveRunDue(policy, new Date())) continue;
-        const entity = kernel.registry.allDataEntities().find((candidate)=>candidate.name===policy.entityName && candidate.archiveEligible); if (!entity || runningEntities.has(entity.name)) continue; runningEntities.add(entity.name); const actor='archive-scheduler'; const jobId=randomUUID(); insertJob(kernel,jobId,entity.name,actor);
-        try { const summary=await archiveBatch(kernel,entity,policy,actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed',JSON.stringify(summary),jobId); markArchiveRun(kernel, entity.name); }
+        const entity = kernel.registry.allDataEntities().find((candidate)=>candidate.name===policy.entityName && candidate.archiveEligible); if (!entity || runningEntities.has(entity.name)) continue; runningEntities.add(entity.name); const actor='archive-scheduler'; const jobId=randomUUID();
+        try { insertJob(kernel,jobId,entity.name,actor); const summary=await archiveBatch(kernel,entity,policy,actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed',JSON.stringify(summary),jobId); markArchiveRun(kernel, entity.name); }
         catch(error){kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,error=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('failed',error instanceof Error?error.message:String(error),jobId);}
         finally { runningEntities.delete(entity.name); }
       }
     } finally { schedulerRunning = false; }
   };
   const scheduler = setInterval(() => { void runScheduled(); }, 60 * 60_000); scheduler.unref();
+  app.addHook('onClose', async () => { clearInterval(scheduler); });
   app.get('/api/system/archive/policies', (request) => {
     const actor = requireAdmin(request);
     const policies = kernel.db.prepare('SELECT * FROM "FW_ArchivePolicy" ORDER BY entityName').all();
@@ -230,8 +231,8 @@ export function registerArchiveRoutes(app: FastifyInstance, kernel: Kernel, requ
     const actor = requireAdmin(request); const entity = entityOrThrow(kernel, request.params.entity); const policy = policyRow(kernel, entity.name); if (!policy || !policy.enabled) return reply.status(409).send({ error: 'An enabled archive policy is required' });
     if (runningEntities.has(entity.name)) return reply.status(409).send({ error: 'Archive already running for this entity' });
     runningEntities.add(entity.name);
-    const jobId = randomUUID(); insertJob(kernel, jobId, entity.name, actor);
-    try { const summary = await archiveBatch(kernel, entity, policy, actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed', JSON.stringify(summary), jobId); markArchiveRun(kernel, entity.name); return { jobId, ...summary }; }
+    const jobId = randomUUID();
+    try { insertJob(kernel, jobId, entity.name, actor); const summary = await archiveBatch(kernel, entity, policy, actor); kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,summaryJson=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('completed', JSON.stringify(summary), jobId); markArchiveRun(kernel, entity.name); return { jobId, ...summary }; }
     catch (error) { kernel.db.prepare('UPDATE "FW_DataJob" SET status=?,error=?,modifiedAt=CURRENT_TIMESTAMP WHERE jobId=?').run('failed', error instanceof Error ? error.message : String(error), jobId); throw error; }
     finally { runningEntities.delete(entity.name); }
   });

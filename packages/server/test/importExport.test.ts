@@ -5,7 +5,7 @@ import type { Kernel } from '@emu/core';
 import { buildServer } from '../src/server.js';
 import { applyErpSample } from './fixtures/erpSample.js';
 import { completeTestSetup, TEST_SETUP_CODE } from './setupHelper.js';
-import { safeCsvCell, unescapeCsvCell } from '../src/importExport.js';
+import { safeCsvCell, safeEntityCsvCell, unescapeCsvCell } from '../src/importExport.js';
 
 /** Builds a minimal multipart/form-data body for fastify's inject() (no external deps). */
 function buildMultipart(fields: { name: string; value: string }[], file?: { name: string; filename: string; content: Buffer; contentType: string }) {
@@ -31,7 +31,8 @@ function buildMultipart(fields: { name: string; value: string }[], file?: { name
 
 describe('import/export', () => {
   it('round-trips apostrophe escaped CSV cells with legacy package compatibility', () => {
-    for (const value of ['=1+2', '-5', "'quoted"]) expect(unescapeCsvCell(safeCsvCell(value), 'apostrophe-v1')).toBe(value);
+    for (const value of ['=1+2', '-5', "'quoted", "  'quoted"]) expect(unescapeCsvCell(safeEntityCsvCell(value), 'apostrophe-v1')).toBe(value);
+    expect(safeCsvCell("'Tis")).toBe("'Tis");
     expect(unescapeCsvCell("'=1+2")).toBe('=1+2');
     expect(unescapeCsvCell("''quoted", 'apostrophe-v1')).toBe("'quoted");
   });
