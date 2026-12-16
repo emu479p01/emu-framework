@@ -310,7 +310,9 @@ describe('syncSchema', () => {
     const open = () => new DatabaseCtor(file);
     try {
       let db = open();
-      syncSchema(db, registryFor(['x']));
+      syncSchema(db, registryFor([]));
+      db.exec('DROP TABLE FW_ManagedIndex; CREATE INDEX IF NOT EXISTS "A_Row_LookupIdx" ON "A_Row" ("x")');
+      expect(syncSchema(db, registryFor(['x'])).indexErrors).toEqual([]);
       db.exec(`INSERT INTO A_Row (x,y) VALUES ('same','one'), ('same','two'); CREATE INDEX "A_Row_CustomIdx" ON A_Row(y); CREATE INDEX "UserIndex" ON A_Row(x)`);
       db.close();
 
@@ -337,6 +339,10 @@ describe('syncSchema', () => {
       const remaining = (db.prepare(`PRAGMA index_list("A_Row")`).all() as { name: string }[]).map(i => i.name);
       expect(remaining).toContain('A_Row_CustomIdx');
       expect(remaining).toContain('UserIndex');
+      syncSchema(db, registryFor(['x']));
+      db.exec('DROP INDEX A_Row_LookupIdx; CREATE INDEX A_Row_LookupIdx ON A_Row(x COLLATE NOCASE)');
+      expect(syncSchema(db, registryFor([])).droppedIndexes).toEqual([]);
+      expect(db.prepare("SELECT sql FROM sqlite_schema WHERE name='A_Row_LookupIdx'").get()).toMatchObject({ sql: expect.stringContaining('NOCASE') });
       db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

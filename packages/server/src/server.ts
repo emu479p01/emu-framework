@@ -427,8 +427,9 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
   kernel.registerNativeLogic(registerSystemHooks);
   const appDirs = [...(options.appDirs ?? [])];
   for (const dir of appDirs) kernel.loadAppFromDir(dir);
-  kernel.sync();
-  kernel.syncDesigner();
+  for (const result of [kernel.sync(), kernel.syncDesigner()]) {
+    for (const issue of result.indexErrors) console.warn(`[Schema sync] ${issue.table}.${issue.name}: ${issue.error}`);
+  }
   migrateLegacyCoreTables(kernel);
   // boot-time only (seed-style logic isn't idempotent) — persistent hooks
   // belong in kernel.registerNativeLogic or script artifacts
