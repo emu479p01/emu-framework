@@ -65,15 +65,27 @@ describe('PU 1.4.6 data validation report (#59)', () => {
     expect(last.nextOffset).toBeNull();
   }, 60_000);
 
-  it('does not rescan later pages even after the cache expires, but rescans the first page', async () => {
+  it('rejects a later page once the cached scan has expired, and rescans on the first page', async () => {
     const base = Date.now();
     const cached = (await report('?refresh=1')).json();
     const spy = vi.spyOn(Date, 'now').mockReturnValue(base + FIVE_MINUTES + 60_000);
-    const laterPage = (await report('?offset=500')).json();
-    expect(laterPage.scannedAt).toBe(cached.scannedAt);
-    const expired = (await report()).json();
-    expect(expired.scannedAt).not.toBe(cached.scannedAt);
-    spy.mockRestore();
+    try {
+      // The cache is bounded: a later page must not keep serving a list older than the window.
+      const laterPage = await report('?offset=500');
+      expect(laterPage.statusCode).toBe(409);
+      expect(laterPage.body).toContain('expired');
+      const expired = (await report()).json();
+      expect(expired.scannedAt).not.toBe(cached.scannedAt);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 60_000);
+
+  it('ignores refresh=1 on later pages, so their offsets keep addressing the same list', async () => {
+    const first = (await report('?refresh=1')).json();
+    const later = (await report('?offset=500&refresh=1')).json();
+    expect(later.scannedAt).toBe(first.scannedAt);
+    expect(later.violations).toHaveLength(500);
   }, 60_000);
 
   it('uses the cached scan for a repeat request inside the five-minute window', async () => {
@@ -89,6 +101,39 @@ describe('PU 1.4.6 data validation report (#59)', () => {
     spy.mockRestore();
     expect(after.scannedAt).not.toBe(before.scannedAt);
     expect(after.count).toBe(2000);
+  }, 60_000);
+
+  it('runs a refresh that arrives during a running scan again once that scan ends', async () => {
+    let tick = Date.now();
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => (tick += 1000));
+    try {
+      const [first, second] = await Promise.all([report('?refresh=1'), report('?refresh=1')]);
+      expect(first.statusCode, first.body).toBe(200);
+      expect(second.statusCode, second.body).toBe(200);
+      // The second request must not share the first request's scan, which may have read rows before it was asked.
+      expect(second.json().scannedAt).not.toBe(first.json().scannedAt);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 60_000);
+
+  it('flags an enum value that is not valid in the registry the scan uses', async () => {
+    const kernel = (app as unknown as { kernel: Kernel }).kernel;
+    const before = (await report('?refresh=1')).json().count as number;
+    // partyType 9 is not in ERP_DirPartyType (0 and 1 only); name is filled so only the enum is wrong.
+    const inserted = kernel.db.prepare('INSERT INTO "ERP_DirPartyTable" (name,partyType) VALUES (?,?)').run('Bad enum party', 9);
+    try {
+      const scanned = (await report('?refresh=1')).json();
+      expect(scanned.count).toBe(before + 1);
+      const violations: Array<{ table: string; field: string; issue: string }> = [];
+      for (let offset = 0; offset < scanned.count; offset += 500) {
+        violations.push(...(await report(`?offset=${offset}`)).json().violations);
+      }
+      expect(violations).toContainEqual(expect.objectContaining({ table: 'ERP_DirPartyTable', field: 'partyType', issue: 'is not a valid enum value' }));
+    } finally {
+      kernel.db.prepare('DELETE FROM "ERP_DirPartyTable" WHERE id=?').run(Number(inserted.lastInsertRowid));
+      await report('?refresh=1');
+    }
   }, 60_000);
 
   it('still refuses non-admin callers', async () => {

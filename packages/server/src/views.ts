@@ -14,14 +14,15 @@ type QueryValue = string | number | boolean | null;
 const quote = (value: string) => `"${value.replaceAll('"', '""')}"`;
 const hashToken = (token: string) => createHash('sha256').update(token).digest('hex');
 
-function legacyFieldError(kernel: Kernel, field: FieldMeta, value: unknown): string | null {
+function legacyFieldError(kernel: Kernel, registry: Kernel['registry'], field: FieldMeta, value: unknown): string | null {
   if (field.mandatory && (value == null || value === '')) return 'is mandatory';
   if (value == null) return null;
   if (field.type === 'date' && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:/.test(value)) return 'contains a timestamp instead of a date';
   if (field.maxLength !== undefined && typeof value === 'string' && value.length > field.maxLength) return `exceeds maxLength ${field.maxLength}`;
   if (field.type === 'int' && (typeof value !== 'number' || !Number.isInteger(value))) return 'is not an integer';
   if (['real', 'enum', 'reference'].includes(field.type) && (typeof value !== 'number' || !Number.isFinite(value))) return 'is not a finite number';
-  if (field.type === 'enum' && field.enumName && !kernel.registry.getEnum(field.enumName).values.some((entry) => entry.value === value)) return 'is not a valid enum value';
+  // Enums come from the registry the scan started with, so a reload mid-scan cannot change the rules half-way through.
+  if (field.type === 'enum' && field.enumName && !registry.getEnum(field.enumName).values.some((entry) => entry.value === value)) return 'is not a valid enum value';
   if (field.type === 'reference' && field.reference && !kernel.db.prepare(`SELECT 1 FROM "${field.reference.table}" WHERE id=?`).get(value)) return 'references a missing record';
   return null;
 }
@@ -46,8 +47,7 @@ interface ValidationScan {
  * query, and the loop yields between chunks. No better-sqlite3 iterator stays open across an await,
  * because that would make the connection busy for every other request.
  */
-async function scanDataValidation(kernel: Kernel): Promise<ValidationScan> {
-  const registry = kernel.registry;
+async function scanDataValidation(kernel: Kernel, registry: Kernel['registry']): Promise<ValidationScan> {
   const scannedAtMs = Date.now();
   const violations: ValidationViolation[] = [];
   let count = 0;
@@ -62,7 +62,7 @@ async function scanDataValidation(kernel: Kernel): Promise<ValidationScan> {
       const rows = chunk.all(after, VALIDATION_CHUNK_ROWS) as Array<Record<string, unknown> & { id: number }>;
       if (!rows.length) break;
       for (const row of rows) for (const field of fields) {
-        const issue = legacyFieldError(kernel, field, row[storageField(field.name)]);
+        const issue = legacyFieldError(kernel, registry, field, row[storageField(field.name)]);
         if (!issue) continue;
         count += 1;
         if (violations.length < VALIDATION_STORED_LIMIT) violations.push({ table: table.name, id: row.id, field: field.name, issue });
@@ -309,26 +309,54 @@ export function registerViewRoutes(app: FastifyInstance, kernel: Kernel, deps: V
     return '\uFEFF' + stringify(safe, { header: true, columns: compiled.schema.map((column) => ({ key: column.name, header: safeCsvCell(column.label) })) });
   });
 
-  // One shared scan per kernel: concurrent requests await the same run, later pages read the cached result.
+  // One shared scan per kernel: concurrent requests await the same run, the first page caches it for a bounded time,
+  // and later pages read that same cached list so their offsets stay valid.
   let validationCache: ValidationScan | null = null;
+  let validationCacheGeneration = 0;
+  let validationCacheTimer: ReturnType<typeof setTimeout> | undefined;
+  let validationGeneration = 0;
   let validationInFlight: { registry: Kernel['registry']; promise: Promise<ValidationScan> } | null = null;
-  const validationScan = (refresh: boolean, offset: number): Promise<ValidationScan> => {
-    const registry = kernel.registry;
-    // The cache is tied to one registry object; a new registry means the table set may differ.
-    if (validationCache && validationCache.registry !== registry) validationCache = null;
-    if (validationInFlight && validationInFlight.registry !== registry) validationInFlight = null;
-    const fresh = validationCache !== null && Date.now() - validationCache.scannedAtMs < VALIDATION_SCAN_TTL_MS;
-    // Pages after the first never rescan, so offsets always address the same list.
-    if (validationCache && !refresh && (offset > 0 || fresh)) return Promise.resolve(validationCache);
-    if (validationInFlight) return validationInFlight.promise;
-    const promise = scanDataValidation(kernel).then((scan) => {
-      validationCache = scan;
+  const dropValidationCache = () => {
+    validationCache = null;
+    clearTimeout(validationCacheTimer);
+    validationCacheTimer = undefined;
+  };
+  const keepValidationCache = (scan: ValidationScan, generation: number) => {
+    dropValidationCache();
+    validationCache = scan;
+    validationCacheGeneration = generation;
+    // Free the list (it can hold 100,000 violations) even if nobody asks for the report again.
+    validationCacheTimer = setTimeout(() => { if (validationCache === scan) dropValidationCache(); }, VALIDATION_SCAN_TTL_MS);
+    validationCacheTimer.unref?.();
+  };
+  const startValidationScan = (registry: Kernel['registry']): Promise<ValidationScan> => {
+    const generation = ++validationGeneration;
+    const promise = scanDataValidation(kernel, registry).then((scan) => {
+      // A scan that finishes after a newer one started, or after the registry changed, must not replace the cache.
+      if (generation > validationCacheGeneration && scan.registry === kernel.registry) keepValidationCache(scan, generation);
       return scan;
     }).finally(() => {
       if (validationInFlight?.promise === promise) validationInFlight = null;
     });
     validationInFlight = { registry, promise };
     return promise;
+  };
+  const validationScan = (refresh: boolean, offset: number): Promise<ValidationScan> => {
+    const registry = kernel.registry;
+    // The cache is tied to one registry object; a new registry means the table set may differ.
+    if (validationCache && validationCache.registry !== registry) dropValidationCache();
+    if (validationInFlight && validationInFlight.registry !== registry) validationInFlight = null;
+    if (validationCache && Date.now() - validationCache.scannedAtMs >= VALIDATION_SCAN_TTL_MS) dropValidationCache();
+    // Only the first page starts a scan. Later pages must read the list their offsets came from.
+    if (offset > 0) {
+      if (!validationCache) return Promise.reject(Object.assign(new Error('The data validation report has expired. Reload it from the first page.'), { statusCode: 409 }));
+      return Promise.resolve(validationCache);
+    }
+    if (validationCache && !refresh) return Promise.resolve(validationCache);
+    if (validationInFlight && !refresh) return validationInFlight.promise;
+    // A refresh that arrives during a running scan may have been asked after that scan read some rows, so it runs again once that scan ends.
+    if (validationInFlight) return validationInFlight.promise.catch(() => undefined).then(() => validationScan(true, 0));
+    return startValidationScan(registry);
   };
 
   app.get<{ Querystring: { offset?: string; refresh?: string } }>('/api/system/data-validation-report', async (req) => {

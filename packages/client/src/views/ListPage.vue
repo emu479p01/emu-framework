@@ -83,15 +83,21 @@ async function loadLookups() {
     lookups.value[name] = Object.fromEntries(data.map((row) => [row.id, String(row[titleField] ?? row.id)]));
   }
 }
+// The applied search, filter field and sort. The list and the table export both use these, so an export matches the rows on screen.
+function appliedQueryParams(): Record<string, string> {
+  return {
+    sort: `${sortKey.value}:${sortDir.value}`,
+    ...(appliedSearch.value && appliedFilterField.value ? { [`filter.${appliedFilterField.value}.contains`]: appliedSearch.value } : {}),
+    ...(appliedSearch.value && !appliedFilterField.value ? { search: appliedSearch.value } : {}),
+  };
+}
 async function load() {
   if (!table.value) return;
   loading.value = true; errorMessage.value = '';
   try {
     await loadLookups();
     const result = await api.list(table.value.name, {
-      limit: pageSize, offset: (page.value - 1) * pageSize, sort: `${sortKey.value}:${sortDir.value}`,
-      ...(appliedSearch.value && appliedFilterField.value ? { [`filter.${appliedFilterField.value}.contains`]: appliedSearch.value } : {}),
-      ...(appliedSearch.value && !appliedFilterField.value ? { search: appliedSearch.value } : {}),
+      limit: pageSize, offset: (page.value - 1) * pageSize, ...appliedQueryParams(),
     });
     rows.value = result.data; total.value = result.total;
   } catch (error) {
@@ -118,22 +124,26 @@ function downloadExport(url: string) {
   const link = document.createElement('a'); link.href = url; link.rel = 'noopener'; document.body.appendChild(link); link.click(); link.remove();
 }
 // Ask the server first: a capped export gets a warning before the file is downloaded.
-async function startExport(url: string) {
+// Only the table export takes filters; the entity export has none, so its warning must not ask for one.
+async function startExport(url: string, filterable: boolean) {
   const preflight = await exportPreflight(url);
   if (!preflight?.truncated) { downloadExport(url); return; }
+  const cap = preflight.cap.toLocaleString('en-US');
   dialog.warning({
     title: 'Export is capped',
-    content: `Only the first ${preflight.cap.toLocaleString('en-US')} rows will be exported. Add a filter or continue`,
+    content: filterable
+      ? `Only the first ${cap} rows will be exported. Add a filter or continue`
+      : `Only the first ${cap} rows will be exported. Continue?`,
     positiveText: 'Continue',
-    negativeText: 'Add a filter',
+    negativeText: filterable ? 'Add a filter' : 'Cancel',
     onPositiveClick: () => downloadExport(url),
   });
 }
 function exportData(format: string) {
   if (!table.value) return;
-  void startExport(api.exportUrl(table.value.name, format as 'csv' | 'xlsx'));
+  void startExport(api.exportUrl(table.value.name, format as 'csv' | 'xlsx', appliedQueryParams()), true);
 }
-function exportEntity(format:'xlsx'|'csv'){if(!activeEntity.value)return;void startExport(`/api/data-entities/${encodeURIComponent(activeEntity.value.name)}/export?format=${format}`);}
+function exportEntity(format:'xlsx'|'csv'){if(!activeEntity.value)return;void startExport(`/api/data-entities/${encodeURIComponent(activeEntity.value.name)}/export?format=${format}`, false);}
 function back() { window.history.length > 1 ? router.back() : router.push(formPath.value || '/'); }
 </script>
 
