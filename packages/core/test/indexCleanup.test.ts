@@ -33,6 +33,28 @@ describe('stale managed index cleanup', () => {
     expect(hasIndex(kernel, 'WEB_B_OtherIdx')).toBe(true);
   });
 
+  it('keeps indexes across tables when the entire boot apply aborted', () => {
+    const kernel = seeded();
+    const next = [manifest, table('WEB_A', false), table('WEB_B', true), extension('WEB_B')];
+    expect(kernel.applyWebArtifacts(next, { boot: true })).toEqual([]);
+    kernel.retryIndexCleanup([{ kind: 'table', name: 'WEB_B', error: 'schema failed', applyAborted: true }]);
+    expect(hasIndex(kernel, 'WEB_A_KeyIdx')).toBe(true);
+    kernel.close();
+  });
+
+  it('retries a failed boot drop on an identical save', () => {
+    const kernel = seeded();
+    const next = [manifest, table('WEB_A', false), table('WEB_B', true), extension('WEB_B')];
+    expect(kernel.applyWebArtifacts(next, { boot: true })).toEqual([]);
+    kernel.db.exec(`CREATE TRIGGER block_boot BEFORE DELETE ON "FW_ManagedIndex" BEGIN SELECT RAISE(ABORT, 'blocked'); END`);
+    expect(kernel.sync().indexErrors).toHaveLength(1);
+    expect(hasIndex(kernel, 'WEB_A_KeyIdx')).toBe(true);
+    kernel.db.exec('DROP TRIGGER block_boot');
+    expect(kernel.applyWebArtifacts(next)).toEqual([]);
+    expect(hasIndex(kernel, 'WEB_A_KeyIdx')).toBe(false);
+    kernel.close();
+  });
+
   it('retries cleanup on a later save that leaves the table unchanged', () => {
     const kernel = seeded();
     // an app-level failure defers every drop

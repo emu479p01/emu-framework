@@ -125,6 +125,7 @@ type IndexProtection = ReadonlySet<string> | 'all';
 function indexProtection(errors: WebArtifactError[], artifacts: AnyMeta[]): IndexProtection {
   const tables = new Set<string>();
   for (const error of errors) {
+    if (error.applyAborted) return 'all';
     // Designer identifies stored rows by name. A rejected replacement can have
     // a different kind from the extension whose index is still needed.
     if (artifacts.some((a) => a.name === error.name && a.kind !== error.kind &&
@@ -370,6 +371,8 @@ export class Kernel {
     });
     const candidateSignature = createHash('sha256').update(JSON.stringify(sorted)).digest('hex');
     if (candidateSignature === this.successfulWebSignature) {
+      // A previous boot may have deferred cleanup even though the metadata matched.
+      if (!options.boot) this.retryIndexCleanup();
       const finishedAt = performance.now();
       this.lastApplyMetrics = {
         totalMs: finishedAt - applyStartedAt,
@@ -583,6 +586,8 @@ export class Kernel {
         this.migrateEncryptedFields(previousTables, final.allTables());
       })();
     } catch (err) {
+      // After a boot abort the base registry lacks every persisted web extension.
+      if (options.boot) this.indexProtection = 'all';
       const webArtifactError = (err as { webArtifactError?: WebArtifactError })?.webArtifactError;
       if (webArtifactError) return [{ ...webArtifactError, applyAborted: true }];
       errors.push({ applyAborted: true, kind: 'table', name: phase === 'table' ? syncTableName : 'encrypted-field-migration', error: err instanceof Error ? err.message : String(err) });

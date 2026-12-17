@@ -175,12 +175,19 @@ interface ManagedIndex { tableName: string; indexName: string; definition: strin
 /** Drop a stale managed index if it is still ours; either way release the ownership record. */
 function dropManagedIndex(db: Database, { tableName, indexName, definition }: ManagedIndex, result: Pick<SyncResult, 'droppedIndexes' | 'indexErrors'>): void {
   try {
-    const current = db.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name=? AND name=?").get(tableName, indexName) as { sql: string | null } | undefined;
-    const owned = indexName.startsWith(`${tableName}_`) && current?.sql === definition;
-    db.transaction(() => {
-      if (owned) db.exec(`DROP INDEX ${quote(indexName)}`);
+    const owned = db.transaction(() => {
+      // The retry scan can precede this write lock. Recheck both the tracking row
+      // and the physical index before removing anything another connection changed.
+      const tracked = db.prepare('SELECT 1 FROM "FW_ManagedIndex" WHERE tableName=? AND indexName=? AND definition=?')
+        .get(tableName, indexName, definition);
+      if (!tracked) return false;
+      const current = db.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name=? AND name=?")
+        .get(tableName, indexName) as { sql: string | null } | undefined;
+      const matches = indexName.startsWith(`${tableName}_`) && current?.sql === definition;
+      if (matches) db.exec(`DROP INDEX ${quote(indexName)}`);
       db.prepare('DELETE FROM "FW_ManagedIndex" WHERE tableName=? AND indexName=?').run(tableName, indexName);
-    })();
+      return matches;
+    }).immediate();
     if (owned) result.droppedIndexes.push(indexName);
   } catch (err) {
     result.indexErrors.push({ table: tableName, name: indexName, error: err instanceof Error ? err.message : String(err) });
