@@ -51,6 +51,8 @@ export interface SyncOptions {
   onlyTable?: string;
   /** Keep managed indexes absent from this registry until all artifact sources load. */
   deferIndexDrops?: boolean;
+  /** Tables whose definition is incomplete (a failed artifact): keep their managed indexes. */
+  protectedTables?: ReadonlySet<string>;
 }
 
 /** An unset boolean is false: replace NULLs left by older writes, raw restores or new columns with 0. */
@@ -72,7 +74,7 @@ export function syncSchema(db: Database, registry: MetadataRegistry, options: Sy
   db.exec(`CREATE TABLE IF NOT EXISTS "FW_ManagedIndex" (tableName TEXT NOT NULL, indexName TEXT NOT NULL, definition TEXT NOT NULL, PRIMARY KEY (tableName, indexName))`);
   for (const table of registry.allTables()) {
     if (options.onlyTable && table.name !== options.onlyTable) continue;
-    syncTable(db, table, result, options.deferIndexDrops === true);
+    syncTable(db, table, result, options.deferIndexDrops === true || options.protectedTables?.has(table.name) === true);
   }
   return result;
 }
@@ -129,7 +131,6 @@ function syncIndexes(db: Database, table: TableMeta, result: SyncResult, deferIn
   const prior = new Map(managed.map(row => [row.indexName, row.definition]));
   const lookup = db.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name=? AND name=?");
   const definitionOf = (name: string) => (lookup.get(table.name, name) as { sql: string | null } | undefined)?.sql;
-  const forget = db.prepare('DELETE FROM "FW_ManagedIndex" WHERE tableName=? AND indexName=?');
   const remember = db.prepare('INSERT OR REPLACE INTO "FW_ManagedIndex" (tableName,indexName,definition) VALUES (?,?,?)');
 
   for (const idx of table.indexes ?? []) {
@@ -165,16 +166,39 @@ function syncIndexes(db: Database, table: TableMeta, result: SyncResult, deferIn
 
   if (deferIndexDrops) return;
   for (const { indexName, definition } of managed) {
-    if (declared.has(indexName)) continue;
-    try {
-      const owned = indexName.startsWith(`${table.name}_`) && definitionOf(indexName) === definition;
-      db.transaction(() => {
-        if (owned) db.exec(`DROP INDEX ${quote(indexName)}`);
-        forget.run(table.name, indexName);
-      })();
-      if (owned) result.droppedIndexes.push(indexName);
-    } catch (err) {
-      result.indexErrors.push({ table: table.name, name: indexName, error: err instanceof Error ? err.message : String(err) });
-    }
+    if (!declared.has(indexName)) dropManagedIndex(db, { tableName: table.name, indexName, definition }, result);
   }
+}
+
+interface ManagedIndex { tableName: string; indexName: string; definition: string }
+
+/** Drop a stale managed index if it is still ours; either way release the ownership record. */
+function dropManagedIndex(db: Database, { tableName, indexName, definition }: ManagedIndex, result: Pick<SyncResult, 'droppedIndexes' | 'indexErrors'>): void {
+  try {
+    const current = db.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name=? AND name=?").get(tableName, indexName) as { sql: string | null } | undefined;
+    const owned = indexName.startsWith(`${tableName}_`) && current?.sql === definition;
+    db.transaction(() => {
+      if (owned) db.exec(`DROP INDEX ${quote(indexName)}`);
+      db.prepare('DELETE FROM "FW_ManagedIndex" WHERE tableName=? AND indexName=?').run(tableName, indexName);
+    })();
+    if (owned) result.droppedIndexes.push(indexName);
+  } catch (err) {
+    result.indexErrors.push({ table: tableName, name: indexName, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+/**
+ * Retry the index drops an earlier partial apply deferred, without resyncing any table:
+ * one scan of FW_ManagedIndex. Tables absent from the registry keep their indexes.
+ * `blocked` is only consulted when something is actually stale.
+ */
+export function dropStaleIndexes(db: Database, registry: MetadataRegistry, protectedTables: ReadonlySet<string>, blocked: () => boolean): Pick<SyncResult, 'droppedIndexes' | 'indexErrors'> {
+  const result: Pick<SyncResult, 'droppedIndexes' | 'indexErrors'> = { droppedIndexes: [], indexErrors: [] };
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='FW_ManagedIndex'").get()) return result;
+  const declared = new Map(registry.allTables().map(table => [table.name, new Set((table.indexes ?? []).map(idx => `${table.name}_${idx.name}`))]));
+  const stale = (db.prepare('SELECT tableName, indexName, definition FROM "FW_ManagedIndex"').all() as ManagedIndex[])
+    .filter(row => !protectedTables.has(row.tableName) && declared.get(row.tableName)?.has(row.indexName) === false);
+  if (!stale.length || blocked()) return result;
+  for (const row of stale) dropManagedIndex(db, row, result);
+  return result;
 }
