@@ -6,6 +6,7 @@ This directory is the durable archive of EmuFramework release notes. The reposit
 
 | Version | Type | Released | Notes |
 | --- | --- | --- | --- |
+| 1.4.7 | PU — Proactive Update | Pending | [1.4.7](1.4.7.md) |
 | 1.4.6 | PU — Proactive Update | Pending | [1.4.6](1.4.6.md) |
 | 1.4.5 | PU — Proactive Update | Pending | [1.4.5](1.4.5.md) |
 | 1.4.4 | PU — Proactive Update | 2026-12-14 | [1.4.4](1.4.4.md) |

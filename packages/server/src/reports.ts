@@ -482,6 +482,7 @@ export function registerReportRoutes(app: FastifyInstance, kernel: Kernel, deps:
         mainRows = [rec.toObject()];
       } else {
         const q = buildFilteredQuery(ctx, report.dataSource, { ...filters, sort: req.query.sort }, coerce);
+        if (req.query.preflight === '1') return { truncated: q.existsBeyond(REPORT_PDF_ROW_CAP), cap: REPORT_PDF_ROW_CAP };
         // One extra row tells a capped document apart from one that has exactly the cap.
         q.limit(REPORT_PDF_ROW_CAP + 1);
         const fetched = q.toArray().map((r) => r.toObject());

@@ -445,11 +445,11 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
   // merge web-designer artifacts from designer.db into the registry
   const webArtifactErrors = bootWebArtifacts(kernel);
   // Only remove stale managed indexes after every file and persisted web artifact
-  // has loaded. If any artifact failed to load, keep existing extension indexes.
+  // has loaded. If any artifact failed to load, clean up only the unaffected tables.
   if (webArtifactErrors.length === 0) {
     const result = kernel.sync();
     for (const issue of result.indexErrors) console.warn(`[Schema sync] ${issue.table}.${issue.name}: ${issue.error}`);
-  }
+  } else kernel.retryIndexCleanup(webArtifactErrors);
   migrateLegacyRoleTables(kernel);
   migrateRoleValuesToNames(kernel);
   migrateFrameworkUserCustomization(kernel);

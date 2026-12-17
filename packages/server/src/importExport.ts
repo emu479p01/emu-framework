@@ -184,9 +184,9 @@ export function registerImportExportRoutes(app: FastifyInstance, kernel: Kernel,
       const table = dataTable(req.params.table, req);
       const ctx = userCtx(req);
       const q = buildFilteredQuery(ctx, table.name, req.query, coerce, listSearchFields(table));
+      if (req.query.preflight === '1') return { truncated: q.existsBeyond(EXPORT_ROW_CAP), cap: EXPORT_ROW_CAP };
       q.limit(EXPORT_ROW_CAP + 1);
       const found = q.toArray(); const truncated = found.length > EXPORT_ROW_CAP; const rows = found.slice(0, EXPORT_ROW_CAP).map((r) => r.toObject());
-      if (req.query.preflight === '1') return { truncated, cap: EXPORT_ROW_CAP };
       if (truncated) reply.header('X-Emu-Export-Truncated', String(EXPORT_ROW_CAP));
       const columns = ['id', ...table.fields.map((f) => f.name)];
       const headers = ['ID', ...table.fields.map((f) => f.label ?? f.name)];
