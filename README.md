@@ -4,7 +4,7 @@
 
 EmuFramework is a metadata-driven TypeScript framework for building and operating business applications. This repository contains the framework source, tests, container definitions, and release tooling. Installation guides, tutorials, usage instructions, and detailed reference material live in the separate [EmuFramework documentation repository](https://github.com/emu479p01/emu-framework-docs).
 
-Current framework version: **1.4.6**
+Current framework version: **1.4.7**
 
 ## What it provides
 
@@ -41,38 +41,34 @@ New framework releases use exactly three components: **`Major.Minor.Patch`**.
 The latest canonical English release note remains below because the release workflow copies this marked block into the GitHub Release. The [release-note archive](release-notes/README.md) contains historical notes and guidance for future releases.
 
 <!-- release-notes:start -->
-## PU — EmuFramework v1.4.6
+## PU — EmuFramework v1.4.7
 
 ### Summary
 
-This patch improves sign-in protection, file imports and the reliability of exports, archiving and database updates.
+This patch keeps saved Designer changes in sync with the running application and reduces memory use when checking export sizes.
 
 ### Improvements
 
-- The export dialog warns when a file will contain only the first portion of the results. PDF reports mark incomplete output.
-- Administrators can page through a cached validation report. Use `?refresh=1` on the first page after correcting data. Pass the first page’s `scanId` on later pages to detect another administrator’s refresh. Results expire after five minutes. If a later page returns HTTP 409, restart from the first page.
+- Table, Data Entity, view CSV and report PDF exports check for a row beyond the limit without loading the entire first batch. Download limits and truncation warnings stay the same.
 
 ### Fixes
 
-- Data Entity CSV packages preserve spreadsheet-sensitive text on round trips. Imports handle Excel dates consistently and report invalid files more clearly.
-- Import jobs clean up temporary files. Archive operations check for concurrent edits.
-- Schema synchronization tracks managed indexes and reports the affected table when an update fails.
-- HTTP integrations preserve HEAD requests across 303 redirects.
-- Sign-in throttling and archive size checks have been strengthened.
+- Designer returns HTTP 422 if it cannot apply an artifact or app deletion, a model edit or a model deletion. The previously saved metadata stays in place.
+- Schema synchronization retries removal of obsolete framework-managed indexes. A removed unique index can stop blocking valid records even when the table definition has not changed again.
 
 ### Breaking changes and migration
 
-Data Entity workbooks must name the main sheet `Header`. Rename the first sheet before importing older workbooks. On upgrade, declared indexes matching the previous framework SQL format are reconciled with current metadata. Check for duplicate values before adding unique constraints and review schema warnings at startup.
+No manual migration is required. Clients that automate Designer changes should handle HTTP 422 and correct the reported error before retrying.
 
 ### Upgrade notes
 
 1. Back up the data and Designer databases, attachments and archive storage together.
-2. Upgrade both container images to 1.4.6. For source installations use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
-3. Verify trusted proxy settings and test a representative sign-in, import, export and archive cycle.
+2. Upgrade both container images to 1.4.7. For source installations use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
+3. Review startup diagnostics and verify the expected unique constraints on a database copy.
 
 ### Validation
 
-Run the release policy checks, type checks, automated tests and production builds. Test schema changes on a database copy before deployment.
+Run `pnpm check:release`, `pnpm typecheck`, `pnpm test` and `pnpm build`. Check a Designer change and an export near the configured row limit.
 
 ### Known issues
 
