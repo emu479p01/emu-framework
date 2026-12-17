@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { MetadataRegistry } from './metadata/registry.js';
 import type { AnyMeta, AppManifest, TableMeta } from './metadata/types.js';
 import { LAYER_ORDER } from './metadata/types.js';
-import { syncSchema, type SyncOptions, type SyncResult } from './db/schemaSync.js';
+import { dropStaleIndexes, syncSchema, type SyncOptions, type SyncResult } from './db/schemaSync.js';
 import { ValidationError } from './data/hooks.js';
 import { DataEventCancelled, EventBus } from './data/events.js';
 import { HookRegistry } from './data/hooks.js';
@@ -116,6 +116,29 @@ const WEB_KIND_ORDER = [
   'viewExtension', 'chartExtension', 'functionExtension',
 ];
 
+/** Failures of these kinds cannot leave a table's index list incomplete. */
+const INDEX_NEUTRAL_KINDS = new Set([...WEB_KIND_ORDER, 'report'].filter((kind) => !['app', 'table', 'tableExtension'].includes(kind)));
+
+/** Tables whose managed indexes must be kept; 'all' when the affected tables cannot be known. */
+type IndexProtection = ReadonlySet<string> | 'all';
+
+function indexProtection(errors: WebArtifactError[], artifacts: AnyMeta[]): IndexProtection {
+  const tables = new Set<string>();
+  for (const error of errors) {
+    if (INDEX_NEUTRAL_KINDS.has(error.kind)) continue;
+    if ((error.kind !== 'table' && error.kind !== 'tableExtension') || !error.name) return 'all';
+    const failed = artifacts.filter((a) => a.kind === error.kind && a.name === error.name) as (AnyMeta & { app?: string; model?: string; table?: unknown })[];
+    if (failed.some((a) => !a.app || !a.model)) return 'all';
+    if (error.kind === 'table') { tables.add(error.name); continue; }
+    if (!failed.length) return 'all';
+    for (const extension of failed) {
+      if (typeof extension.table !== 'string' || !extension.table) return 'all';
+      tables.add(extension.table);
+    }
+  }
+  return tables;
+}
+
 /**
  * Boot-time container: holds data database, designer database, metadata registry,
  * and shared event/hook registries.
@@ -125,6 +148,7 @@ export class Kernel {
   applyWebArtifactsAtomic(artifacts: AnyMeta[], persist: () => void): void {
     const registry = this._registry, web = this._webArtifacts;
     const executable = this.executableSignature, successful = this.successfulWebSignature;
+    const protection = this.indexProtection;
     const restoreEvents = this.events.snapshot(), restoreHooks = this.hooks.snapshot();
     const actions = new Map(this.actions), modes = new Map(this.actionModes);
     try {
@@ -138,6 +162,7 @@ export class Kernel {
     } catch (error) {
       this._registry = registry; this._webArtifacts = web;
       this.executableSignature = executable; this.successfulWebSignature = successful;
+      this.indexProtection = protection;
       restoreEvents(); restoreHooks(); this.actions.clear(); this.actionModes.clear();
       for (const [key, value] of actions) this.actions.set(key, value);
       for (const [key, value] of modes) this.actionModes.set(key, value);
@@ -167,6 +192,8 @@ export class Kernel {
   private _webArtifacts: AnyMeta[] = [];
   private executableSignature = '';
   private successfulWebSignature = '';
+  /** From the artifacts that failed in the apply which built the current registry. */
+  private indexProtection: IndexProtection = new Set();
   lastApplyMetrics: MetadataApplyMetrics = {
     totalMs: 0, dependencyAndRegistryMs: 0, schemaSyncMs: 0, executableRegistrationMs: 0, artifactCount: 0,
   };
@@ -251,11 +278,37 @@ export class Kernel {
   /** Sync data DB schema. */
   sync(options: SyncOptions = {}): SyncResult {
     let result!: SyncResult;
+    const protection = this.indexProtection;
+    const deferIndexDrops = !!options.deferIndexDrops || protection === 'all' || this.hasUnreadableArtifact();
     this.db.transaction(() => {
-      result = syncSchema(this.db, this._registry, options);
+      result = syncSchema(this.db, this._registry, { ...options, deferIndexDrops, protectedTables: protection === 'all' ? undefined : protection });
       this.migrateEncryptedFields(undefined, this._registry.allTables());
     })();
     return result;
+  }
+
+  /**
+   * Drop managed indexes that metadata no longer declares, after the web registry is
+   * assembled. Tables touched by `errors` or by the last apply keep theirs. Failures
+   * are logged, never thrown; returns false when some drop still has to be retried.
+   */
+  retryIndexCleanup(errors: WebArtifactError[] = []): boolean {
+    const extra = indexProtection(errors, this._webArtifacts), applied = this.indexProtection;
+    if (extra === 'all' || applied === 'all') return true;
+    try {
+      const result = dropStaleIndexes(this.db, this._registry, new Set([...applied, ...extra]), () => this.hasUnreadableArtifact());
+      for (const issue of result.indexErrors) console.warn(`[Schema sync] ${issue.table}.${issue.name}: ${issue.error}`);
+      return result.indexErrors.length === 0;
+    } catch (err) {
+      console.warn(`[Schema sync] Index cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  /** A stored artifact that cannot be parsed may declare indexes on any table. */
+  private hasUnreadableArtifact(): boolean {
+    if (!this.designerDb.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='FW_WebArtifact'").get()) return false;
+    return Boolean(this.designerDb.prepare('SELECT 1 FROM "FW_WebArtifact" WHERE NOT coalesce(json_valid(json), 0) LIMIT 1').get());
   }
 
   /** Sync designer DB for FW_WebArtifact table. */
@@ -501,6 +554,8 @@ export class Kernel {
       final = build(accepted);
     }
     const registryFinishedAt = performance.now();
+    const protection = indexProtection(errors, sorted);
+    const deferIndexDrops = !!options.boot || protection === 'all' || this.hasUnreadableArtifact();
     // Sync data DB for all tables EXCEPT FW_WebArtifact
     let syncTableName = '';
     let phase: 'table' | 'encrypted-field-migration' = 'table';
@@ -512,7 +567,7 @@ export class Kernel {
           if (table.name === 'FW_WebArtifact') continue;
           if (previous.get(table.name) === JSON.stringify(table)) continue;
           syncTableName = table.name;
-          const syncResult = syncSchema(this.db, final, { onlyTable: table.name, deferIndexDrops: !!options.boot || errors.length > 0 });
+          const syncResult = syncSchema(this.db, final, { onlyTable: table.name, deferIndexDrops, protectedTables: protection === 'all' ? undefined : protection });
           for (const indexError of syncResult.indexErrors) {
             const detail = { kind: 'table', name: indexError.table, error: `index ${indexError.name}: ${indexError.error}` };
             if (options.boot) errors.push(detail);
@@ -533,6 +588,10 @@ export class Kernel {
     const schemaFinishedAt = performance.now();
     this._registry = final;
     this._webArtifacts = regular.map((a) => ({ ...a } as AnyMeta));
+    this.indexProtection = protection;
+    // Unchanged tables are not resynced above, so earlier deferred drops are retried here.
+    // At boot the server does this itself, once it has every load error.
+    const indexesSettled = options.boot || this.retryIndexCleanup();
 
     const executableArtifacts = [...accepted.values()].flat().filter((artifact) =>
       artifact.kind === 'script' || artifact.kind === 'scriptExtension' || artifact.kind === 'function' || artifact.kind === 'functionExtension');
@@ -570,7 +629,8 @@ export class Kernel {
       executableRegistrationMs: finishedAt - schemaFinishedAt,
       artifactCount: artifacts.length,
     };
-    if (errors.length === 0) this.successfulWebSignature = candidateSignature;
+    // A partial apply leaves a registry that matches no successful set: forget the old signature.
+    this.successfulWebSignature = errors.length === 0 && indexesSettled ? candidateSignature : '';
 
     return errors;
   }
