@@ -169,8 +169,9 @@ export function registerDataEntityRoutes(app: FastifyInstance, kernel: Kernel, d
   app.addHook('onClose', async () => { if (cleanupTimer) clearInterval(cleanupTimer); await cleanupRunning; });
   app.get<{ Params: { name: string }; Querystring: { format?: string; preflight?: string } }>('/api/data-entities/:name/export', async (request, reply) => {
     const entity = kernel.registry.getDataEntity(request.params.name); const ctx = deps.userCtx(request); assertPermission(ctx, entity, 'read');
-    const rootMeta = table(kernel, entity.rootTable); const found = ctx.select(entity.rootTable).limit(50_001).toArray(); const truncated = found.length > 50_000; const headers = found.slice(0, 50_000);
-    if (request.query.preflight === '1') return { truncated, cap: 50_000 };
+    const rootMeta = table(kernel, entity.rootTable);
+    if (request.query.preflight === '1') return { truncated: ctx.select(entity.rootTable).existsBeyond(50_000), cap: 50_000 };
+    const found = ctx.select(entity.rootTable).limit(50_001).toArray(); const truncated = found.length > 50_000; const headers = found.slice(0, 50_000);
     if (truncated) reply.header('X-Emu-Export-Truncated', '50000');
     const headerRows = headers.map((record) => Object.fromEntries(entity.fields.map((name) => [name, record.get(name)])));
     const lineRows: Record<string, ObjectRow[]> = {};
