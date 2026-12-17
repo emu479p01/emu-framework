@@ -298,10 +298,14 @@ export function registerViewRoutes(app: FastifyInstance, kernel: Kernel, deps: V
     const query = queryOf(req);
     if ((query.format ?? 'csv').toLowerCase() !== 'csv') throw new ValidationError('Only CSV export is supported');
     const compiled = compile(kernel, view, query, auth.ctx?.policy.rowScope);
+    if (query.preflight === '1') {
+      // Probe the row at offset cap without fetching any row data.
+      const beyond = kernel.db.prepare(`SELECT 1 FROM (${compiled.sql}) LIMIT 1 OFFSET ?`).get(...compiled.parameters, deps.csvMaxRows);
+      return { truncated: beyond !== undefined, cap: deps.csvMaxRows };
+    }
     // One extra row tells a capped export apart from one that happens to be exactly the cap.
     const probe = kernel.db.prepare(`${compiled.sql} LIMIT ?`).all(...compiled.parameters, deps.csvMaxRows + 1);
     const truncated = probe.length > deps.csvMaxRows;
-    if (query.preflight === '1') return { truncated, cap: deps.csvMaxRows };
     const data = truncated ? probe.slice(0, deps.csvMaxRows) : probe;
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header('Content-Disposition', `attachment; filename="${view.name}.csv"`);
