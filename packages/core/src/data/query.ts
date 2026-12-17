@@ -84,7 +84,7 @@ export class Query implements Iterable<Record> {
     return this;
   }
 
-  private buildSql(selectExpr: string): { sql: string; params: FieldValue[] } {
+  private buildSql(selectExpr: string, options: { ordered?: boolean; paged?: boolean } = {}): { sql: string; params: FieldValue[] } {
     const params: FieldValue[] = [];
     let sql = `SELECT ${selectExpr} FROM "${this.table.name}"`;
     if (this.conditions.length > 0 || this.anyLike) {
@@ -112,10 +112,10 @@ export class Query implements Iterable<Record> {
       }
       sql += ` WHERE ${clauses.join(' AND ')}`;
     }
-    if (this.orderings.length > 0) {
+    if (options.ordered !== false && this.orderings.length > 0) {
       sql += ` ORDER BY ${this.orderings.map((o) => `"${o.field}" ${o.dir}`).join(', ')}`;
     }
-    if (this.limitN !== undefined) {
+    if (options.paged !== false && this.limitN !== undefined) {
       sql += ` LIMIT ${this.limitN} OFFSET ${this.offsetN ?? 0}`;
     }
     return { sql, params };
@@ -143,5 +143,17 @@ export class Query implements Iterable<Record> {
     this.ctx._assertRead(this.table);
     const { sql, params } = this.buildSql('COUNT(*) AS n');
     return this.ctx._scalar(sql, params) as number;
+  }
+
+  /**
+   * True when more than `cap` rows match, i.e. the row at offset `cap` exists. One existence check that returns no
+   * row data, so a capped export can be checked without hydrating the rows. Ordering is skipped (it cannot change
+   * whether a row exists), and this query's own limit, offset and ordering are left as they were.
+   */
+  existsBeyond(cap: number): boolean {
+    this.ctx._assertRead(this.table);
+    const whole = Number.isFinite(cap) ? Math.max(0, Math.floor(cap)) : 0;
+    const { sql, params } = this.buildSql('1', { ordered: false, paged: false });
+    return this.ctx._scalar(`${sql} LIMIT 1 OFFSET ${whole}`, params) !== null;
   }
 }

@@ -1,4 +1,4 @@
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   CORE_VERSION,
   metadataArtifactSchema,
@@ -139,7 +139,6 @@ export function bootWebArtifacts(kernel: Kernel): WebArtifactError[] {
   const errors: WebArtifactError[] = [];
   const stored = loadStored(kernel, errors);
   errors.push(...kernel.applyWebArtifacts(stored as unknown as AnyMeta[], { boot: true }));
-  if (errors.length) console.warn('[Schema sync] Deferring index removal until all artifacts load successfully.');
   for (const e of errors) {
     console.warn(`Web artifact ${e.kind} '${e.name}' skipped: ${e.error}`);
   }
@@ -750,6 +749,39 @@ export function registerDesignerRoutes(
     },
   );
 
+  // These edits only replace or remove existing artifacts. Keep unrelated diagnostics
+  // recoverable, but roll back every row in a cascade if the kernel rejects the set.
+  function applyExistingChanges(
+    req: FastifyRequest, reply: FastifyReply, before: MetadataArtifact[], after: MetadataArtifact[],
+    orphanedTables?: string[],
+  ) {
+    assertExecutable(req, before, after);
+    const originals = new Map(before.map((artifact) => [artifact.name, artifact]));
+    const candidates = new Map(after.map((artifact) => [artifact.name, artifact]));
+    const rejected = new Error('Designer apply aborted');
+    try {
+      kernel.designerDb.transaction(() => {
+        for (const row of kernel.designerContext().select('FW_WebArtifact').toArray()) {
+          const name = String(row.f.name);
+          const original = originals.get(name);
+          if (!original) continue; // Leave unreadable legacy rows untouched.
+          const next = candidates.get(name);
+          if (!next) row.delete();
+          else if (next !== original) {
+            row.setMany(artifactColumns(next));
+            row.update();
+          }
+        }
+        lastErrors = kernel.applyWebArtifacts(after as unknown as AnyMeta[]);
+        if (lastErrors.some((error) => error.applyAborted)) throw rejected;
+      })();
+    } catch (error) {
+      if (error !== rejected) throw error;
+      return reply.status(422).send({ error: lastErrors.find((item) => item.applyAborted)!.error, errors: lastErrors });
+    }
+    return { ok: true, errors: lastErrors, ...(orphanedTables ? { orphanedTables } : {}) };
+  }
+
   app.delete<{ Params: { kind: string; name: string } }>(
     '/api/designer/artifacts/:kind/:name',
     (req, reply) => {
@@ -762,41 +794,19 @@ export function registerDesignerRoutes(
         assertScope(req, { kind, name, app: stored.app });
       }
       const before = loadStored(kernel);
-      assertExecutable(req, before, before.filter((artifact) =>
-        artifact.name !== name && !(kind === 'app' && 'app' in artifact && artifact.app === name)));
-
-      if (kind === 'app') {
-        if (name === 'system') return reply.status(400).send({ error: 'Cannot delete system app' });
-        // Cascade metadata only. Physical tables are intentionally retained as orphans.
-        const ownedTables: string[] = [];
-        const all = ctx.select('FW_WebArtifact').toArray();
-        for (const row of all) {
-          if (row.f.name === name) {
-            row.delete();
-            continue;
-          }
-          try {
-            const art = JSON.parse(row.f.json as string) as any;
-            if (art && art.app === name) {
-              if (art.kind === 'table') ownedTables.push(art.name);
-              row.delete();
-            }
-          } catch {
-            // ignore bad json
-          }
-        }
-        lastErrors = kernel.applyWebArtifacts(loadStored(kernel) as unknown as AnyMeta[]);
-        return { ok: true, errors: lastErrors, orphanedTables: ownedTables };
-      } else {
-        const existing = ctx.select('FW_WebArtifact').whereEq({ name }).firstOnly();
-        if (!existing) return reply.status(404).send({ error: `Artifact '${name}' not found` });
-        existing.delete();
+      if (kind === 'app' && name === 'system') return reply.status(400).send({ error: 'Cannot delete system app' });
+      if (kind !== 'app' && !before.some((artifact) => artifact.name === name)) {
+        return reply.status(404).send({ error: `Artifact '${name}' not found` });
       }
-
-      lastErrors = kernel.applyWebArtifacts(loadStored(kernel) as unknown as AnyMeta[]);
-      // deleting a table artifact also drops its (now orphaned) data table
-      // Metadata deletion intentionally preserves the physical table and its data.
-      return { ok: true, errors: lastErrors, orphanedTables: kind === 'table' ? [name] : [] };
+      // Delete metadata only. Physical tables and their data remain available as orphans.
+      const orphanedTables = kind === 'table' ? [name] : [];
+      const after = before.filter((artifact) => {
+        if (artifact.name === name) return false;
+        if (kind !== 'app' || !('app' in artifact) || artifact.app !== name) return true;
+        if (artifact.kind === 'table') orphanedTables.push(artifact.name);
+        return false;
+      });
+      return applyExistingChanges(req, reply, before, after, orphanedTables);
     },
   );
 
@@ -842,34 +852,12 @@ export function registerDesignerRoutes(
 
       const changedLayer = oldLayer && oldLayer !== layer;
       const before = loadStored(kernel);
-      assertExecutable(req, before, before.map((artifact) => {
+      return applyExistingChanges(req, reply, before, before.map((artifact) => {
         if (artifact.name === appName) return manifest as MetadataArtifact;
         return changedLayer && 'app' in artifact && artifact.app === appName && artifact.model === model
           ? { ...artifact, layer: layer as 'CUS' } as MetadataArtifact
           : artifact;
       }));
-
-      const all = ctx.select('FW_WebArtifact').toArray();
-      for (const row of all) {
-        if (row.f.name === appName) {
-          row.set('json', JSON.stringify(manifest));
-          row.update();
-          continue;
-        }
-        if (changedLayer) {
-          try {
-            const art = JSON.parse(row.f.json as string) as any;
-            if (art && art.app === appName && art.model === model) {
-              art.layer = layer;
-              row.set('json', JSON.stringify(art));
-              row.update();
-            }
-          } catch {}
-        }
-      }
-
-      lastErrors = kernel.applyWebArtifacts(loadStored(kernel) as unknown as AnyMeta[]);
-      return { ok: true, errors: lastErrors };
     },
   );
 
@@ -884,37 +872,11 @@ export function registerDesignerRoutes(
       assertScope(req, { app });
 
       const before = loadStored(kernel);
-      assertExecutable(req, before, before
+      return applyExistingChanges(req, reply, before, before
         .filter((artifact) => !('app' in artifact && artifact.app === app && artifact.model === model))
         .map((artifact) => artifact.kind === 'app' && artifact.name === app
           ? { ...artifact, models: artifact.models?.filter((entry) => entry.name !== model) }
           : artifact));
-
-      const ctx = kernel.designerContext();
-      const all = ctx.select('FW_WebArtifact').toArray();
-      for (const row of all) {
-        if (row.f.name === app) {
-          // patch the app manifest to drop this model
-          try {
-            const manifest = JSON.parse(row.f.json as string) as any;
-            if (manifest && Array.isArray(manifest.models)) {
-              manifest.models = manifest.models.filter((m: any) => m.name !== model);
-              row.set('json', JSON.stringify(manifest));
-              row.update();
-            }
-          } catch {}
-          continue;
-        }
-        try {
-          const art = JSON.parse(row.f.json as string) as any;
-          if (art && art.app === app && art.model === model) {
-            row.delete();
-          }
-        } catch {}
-      }
-
-      lastErrors = kernel.applyWebArtifacts(loadStored(kernel) as unknown as AnyMeta[]);
-      return { ok: true, errors: lastErrors };
     },
   );
 
