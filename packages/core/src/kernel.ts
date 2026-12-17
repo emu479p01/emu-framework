@@ -554,7 +554,8 @@ export class Kernel {
       final = build(accepted);
     }
     const registryFinishedAt = performance.now();
-    const protection = indexProtection(errors, sorted);
+    // Include the previous definitions: a rejected edit may have retargeted a still-stored extension.
+    const protection = indexProtection(errors, [...sorted, ...this._webArtifacts]);
     const deferIndexDrops = !!options.boot || protection === 'all' || this.hasUnreadableArtifact();
     // Sync data DB for all tables EXCEPT FW_WebArtifact
     let syncTableName = '';

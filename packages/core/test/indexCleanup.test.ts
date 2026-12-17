@@ -53,6 +53,13 @@ describe('stale managed index cleanup', () => {
     expect(hasIndex(kernel, 'WEB_B_OtherIdx')).toBe(true);
   });
 
+  it('keeps the old target of an extension whose broken edit points elsewhere', () => {
+    const kernel = seeded();
+    const retargeted = extension('WEB_B', { table: 'WEB_A', fields: [{ name: 'key', type: 'string' }] });
+    expect(kernel.applyWebArtifacts([manifest, table('WEB_A', true), table('WEB_B', true), retargeted])).toHaveLength(1);
+    expect(hasIndex(kernel, 'WEB_B_OtherIdx')).toBe(true);
+  });
+
   it.each([
     ['extension without a target', { ...extension('WEB_B'), table: undefined }],
     ['extension without a model', { ...extension('WEB_B'), model: undefined }],
