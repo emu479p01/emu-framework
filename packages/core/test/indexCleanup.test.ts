@@ -53,6 +53,15 @@ describe('stale managed index cleanup', () => {
     expect(hasIndex(kernel, 'WEB_B_OtherIdx')).toBe(true);
   });
 
+  it('keeps the stored extension index when a rejected replacement changes kind', () => {
+    const kernel = seeded();
+    const invalid = { ...badForm, name: extension('WEB_B').name } as AnyMeta;
+    expect(kernel.applyWebArtifacts([manifest, table('WEB_A', true), table('WEB_B', true), invalid])).toHaveLength(1);
+    kernel.sync();
+    expect(hasIndex(kernel, 'WEB_B_OtherIdx')).toBe(true);
+    kernel.close();
+  });
+
   it('keeps the old target of an extension whose broken edit points elsewhere', () => {
     const kernel = seeded();
     const retargeted = extension('WEB_B', { table: 'WEB_A', fields: [{ name: 'key', type: 'string' }] });

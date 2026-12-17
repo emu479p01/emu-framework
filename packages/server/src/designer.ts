@@ -139,7 +139,6 @@ export function bootWebArtifacts(kernel: Kernel): WebArtifactError[] {
   const errors: WebArtifactError[] = [];
   const stored = loadStored(kernel, errors);
   errors.push(...kernel.applyWebArtifacts(stored as unknown as AnyMeta[], { boot: true }));
-  if (errors.length) console.warn('[Schema sync] Deferring index removal until all artifacts load successfully.');
   for (const e of errors) {
     console.warn(`Web artifact ${e.kind} '${e.name}' skipped: ${e.error}`);
   }
