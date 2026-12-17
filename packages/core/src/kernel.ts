@@ -128,7 +128,7 @@ function indexProtection(errors: WebArtifactError[], artifacts: AnyMeta[]): Inde
     // Designer identifies stored rows by name. A rejected replacement can have
     // a different kind from the extension whose index is still needed.
     if (artifacts.some((a) => a.name === error.name && a.kind !== error.kind &&
-      (a.kind === 'tableExtension' || a.kind === 'table' || a.kind === 'app'))) return 'all';
+      ['tableExtension', 'table', 'app'].includes(a.kind))) return 'all';
     if (INDEX_NEUTRAL_KINDS.has(error.kind)) continue;
     if ((error.kind !== 'table' && error.kind !== 'tableExtension') || !error.name) return 'all';
     const failed = artifacts.filter((a) => a.kind === error.kind && a.name === error.name) as (AnyMeta & { app?: string; model?: string; table?: unknown })[];
