@@ -199,7 +199,9 @@ describe('PU 1.4.7 export preflight probe', () => {
       expect(res.json()).toEqual({ truncated: true, cap: 3 });
       const sql = prepare.mock.calls.map(([text]) => text);
       prepare.mockRestore();
-      expect(sql.some((text) => text.startsWith('SELECT 1 FROM (') && text.endsWith('LIMIT 1 OFFSET ?'))).toBe(true);
+      const probe = sql.find((text) => text.startsWith('SELECT 1 FROM ('));
+      expect(probe).toMatch(/LIMIT 1 OFFSET \?$/);
+      expect(probe).not.toMatch(/ORDER BY/i);
       expect(sql.some((text) => /LIMIT \?$/.test(text))).toBe(false);
     }));
 

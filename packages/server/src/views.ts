@@ -297,8 +297,10 @@ export function registerViewRoutes(app: FastifyInstance, kernel: Kernel, deps: V
     const auth = authorize(req, view);
     const query = queryOf(req);
     if ((query.format ?? 'csv').toLowerCase() !== 'csv') throw new ValidationError('Only CSV export is supported');
-    const compiled = compile(kernel, view, query, auth.ctx?.policy.rowScope);
-    if (query.preflight === '1') {
+    const preflight = query.preflight === '1';
+    // Sorting can require a temporary copy of the whole view and cannot change its row count.
+    const compiled = compile(kernel, preflight ? { ...view, orderBy: [] } : view, query, auth.ctx?.policy.rowScope);
+    if (preflight) {
       // Probe the row at offset cap without fetching any row data.
       const beyond = kernel.db.prepare(`SELECT 1 FROM (${compiled.sql}) LIMIT 1 OFFSET ?`).get(...compiled.parameters, deps.csvMaxRows);
       return { truncated: beyond !== undefined, cap: deps.csvMaxRows };

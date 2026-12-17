@@ -146,7 +146,7 @@ export class Query implements Iterable<Record> {
   }
 
   /**
-   * True when more than `cap` rows match, i.e. the row at offset `cap` exists. One indexed probe that returns no
+   * True when more than `cap` rows match, i.e. the row at offset `cap` exists. One existence check that returns no
    * row data, so a capped export can be checked without hydrating the rows. Ordering is skipped (it cannot change
    * whether a row exists), and this query's own limit, offset and ordering are left as they were.
    */
