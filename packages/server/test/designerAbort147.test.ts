@@ -22,7 +22,7 @@ describe('PU 1.4.7 designer apply abort rollback', () => {
 
   afterEach(async () => app.close());
 
-  const aborted = [{ kind: 'table', name: 'abort-trigger', error: 'apply aborted', applyAborted: true }] as any;
+  const aborted = [{ kind: 'table', name: 'abort-trigger', error: 'apply aborted', applyAborted: true }];
 
   it('rolls back artifact deletion and keeps the stored artifact and registry on apply abort', async () => {
     const payload = { kind: 'table', name: 'ABORTAPP_Keep', app: 'abortapp', model: 'Main', fields: [{ name: 'title', type: 'string' }] };
@@ -31,7 +31,7 @@ describe('PU 1.4.7 designer apply abort rollback', () => {
     const response = await app.inject({ method: 'DELETE', url: '/api/designer/artifacts/table/ABORTAPP_Keep', headers: admin });
     expect(response.statusCode).toBe(422);
     expect(kernel.designerContext().select('FW_WebArtifact').whereEq({ name: 'ABORTAPP_Keep' }).firstOnly()).toBeTruthy();
-    expect(kernel.registry.getTable?.('ABORTAPP_Keep')).toBeTruthy();
+    expect(kernel.registry.getTable('ABORTAPP_Keep')).toBeTruthy();
     apply.mockRestore();
   });
 
@@ -62,5 +62,18 @@ describe('PU 1.4.7 designer apply abort rollback', () => {
     expect(kernel.designerContext().select('FW_WebArtifact').whereEq({ name: 'ABORTAPP_ModelArtifact' }).firstOnly()).toBeTruthy();
     const manifest = JSON.parse(kernel.designerContext().select('FW_WebArtifact').whereEq({ name: 'abortapp' }).firstOnly()!.f.json as string);
     expect(manifest.models.some((model: { name: string }) => model.name === 'Main')).toBe(true);
+  });
+
+  it('commits a model when an unrelated diagnostic does not abort the apply', async () => {
+    const apply = kernel.applyWebArtifacts.bind(kernel);
+    const diagnostic = { kind: 'form', name: 'WEB_Unrelated', error: 'Missing table' };
+    vi.spyOn(kernel, 'applyWebArtifacts').mockImplementationOnce((artifacts) => [...apply(artifacts), diagnostic]);
+    const response = await app.inject({
+      method: 'PUT', url: '/api/designer/artifacts/model/abortapp/Added', headers: admin, payload: { layer: 'CUS' },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ ok: true, errors: [diagnostic] });
+    const row = kernel.designerContext().select('FW_WebArtifact').whereEq({ name: 'abortapp' }).firstOnly()!;
+    expect(JSON.parse(String(row.f.json)).models).toContainEqual(expect.objectContaining({ name: 'Added' }));
   });
 });
