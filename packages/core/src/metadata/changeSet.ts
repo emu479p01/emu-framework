@@ -29,9 +29,14 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
+/** Canonical JSON text: object keys sorted recursively, array order preserved. Shared by revisions and equivalence. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(canonical(value));
+}
+
 export function metadataRevision(artifacts: readonly unknown[]): string {
   const ordered = [...artifacts].sort((a: any, b: any) => `${a.kind}:${a.name}`.localeCompare(`${b.kind}:${b.name}`));
-  return createHash('sha256').update(JSON.stringify(canonical(ordered))).digest('hex');
+  return createHash('sha256').update(canonicalJson(ordered)).digest('hex');
 }
 
 export function previewMetadataChangeSet(
@@ -69,6 +74,7 @@ export function previewMetadataChangeSet(
       continue;
     }
     const artifact = operation.artifact as MetadataArtifact;
+    const diagnosticsBefore = diagnostics.length;
     diagnostics.push(...validateMetadataArtifact(artifact));
     if (artifact.kind !== operation.kind || artifact.name !== operation.name) {
       diagnostics.push({ path: `/operations/${operation.name}`, code: 'identity_mismatch', message: 'Operation kind/name must match the artifact' });
@@ -76,6 +82,10 @@ export function previewMetadataChangeSet(
     if (!options.allowScripts && (artifact.kind === 'script' || artifact.kind === 'scriptExtension' || artifact.kind === 'function' || artifact.kind === 'functionExtension')) {
       diagnostics.push({ path: `/operations/${operation.name}`, code: 'high_risk_script', message: 'AI and automated change sets cannot create executable scripts' });
     }
+    // An upsert that is canonically identical to the artifact already in the working set changes nothing: skip it
+    // (no diff, no schema effect) once every diagnostic, including the script policy, has passed. The existing
+    // working-set clone is kept, so candidateArtifacts never alias the caller's operation payload.
+    if (existing && diagnostics.length === diagnosticsBefore && canonicalJson(existing) === canonicalJson(artifact)) continue;
     byName.set(operation.name, structuredClone(artifact));
     diff.push({ before: existing ? placement(existing) : undefined, after: placement(artifact), op: existing ? 'update' : 'create', kind: operation.kind, name: operation.name, highRisk: artifact.kind === 'script' || artifact.kind === 'scriptExtension' || artifact.kind === 'function' || artifact.kind === 'functionExtension' });
     if (artifact.kind === 'table') {
