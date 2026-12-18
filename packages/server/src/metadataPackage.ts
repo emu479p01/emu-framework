@@ -85,6 +85,7 @@ export function modelPackageOperations(pkg: MetadataPackage, current: MetadataAr
   const selected = new Set(scope.models.map((m) => m.name));
   const existing = current.find((a) => a.kind === 'app' && a.name === scope.app);
   const incoming = pkg.artifacts.find((a) => a.kind === 'app')!;
+  const currentByName = new Map(current.map((artifact) => [artifact.name, artifact]));
   if (existing?.kind === 'app') {
     for (const model of scope.models) {
       const old = existing.models?.find((m) => m.name === model.name);
@@ -99,7 +100,7 @@ export function modelPackageOperations(pkg: MetadataPackage, current: MetadataAr
   const names = new Set(pkg.artifacts.map((a) => a.name));
   for (const artifact of pkg.artifacts) {
     if (artifact.kind === 'app') continue;
-    const old = current.find((a) => a.name === artifact.name);
+    const old = currentByName.get(artifact.name);
     if (old && (old.kind === 'app' || old.kind !== artifact.kind || old.app !== scope.app || old.model !== artifact.model)) throw new Error(`Ownership conflict for '${artifact.name}'`);
     operations.push({ op: 'upsert', kind: artifact.kind, name: artifact.name, artifact });
   }
@@ -118,7 +119,10 @@ export function mergeAppManifest(existing: MetadataArtifact | undefined, incomin
   return {
     ...existing,
     ...incoming,
-    dependsOn: [...new Set([...(existing.dependsOn ?? []), ...(incoming.dependsOn ?? [])])],
-    models: [...models.values()],
+    // A round trip must not add absent optional properties to the manifest.
+    ...(existing.dependsOn || incoming.dependsOn
+      ? { dependsOn: [...new Set([...(existing.dependsOn ?? []), ...(incoming.dependsOn ?? [])])] }
+      : {}),
+    ...(existing.models || incoming.models ? { models: [...models.values()] } : {}),
   };
 }
