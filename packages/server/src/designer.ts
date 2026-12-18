@@ -163,6 +163,28 @@ export function registerDesignerRoutes(
     done(null, payload);
   });
   const previews = new Map<string, { actor: string; expiresAt: number; changeSet: MetadataChangeSet; preview: ChangeSetPreview }>();
+  const prunePreviews = () => {
+    const now = Date.now();
+    for (const [id, item] of previews) if (item.expiresAt <= now) previews.delete(id);
+  };
+  const sweep = setInterval(prunePreviews, 60_000);
+  sweep.unref();
+  app.addHook('onClose', async () => {
+    clearInterval(sweep);
+    previews.clear();
+  });
+  const rememberPreview = (actor: string, changeSet: MetadataChangeSet, preview: ChangeSetPreview) => {
+    prunePreviews();
+    // Map iteration is insertion ordered, including previews created in the same millisecond.
+    const owned: string[] = [];
+    for (const [id, item] of previews) if (item.actor === actor) owned.push(id);
+    if (owned.length >= 3) previews.delete(owned[0]);
+    const previewId = randomUUID();
+    const expiresAt = Date.now() + 10 * 60_000;
+    previews.set(previewId, { actor, expiresAt, changeSet, preview });
+    return { previewId, expiresAt: new Date(expiresAt).toISOString() };
+  };
+  const indexStored = (stored: MetadataArtifact[]) => new Map(stored.map(item => [item.name, item]));
   kernel.designerDb.exec(`
     CREATE TABLE IF NOT EXISTS "FW_ChangeSetAudit" (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -190,8 +212,8 @@ export function registerDesignerRoutes(
     }
   };
 
-  const assertArtifactTransition = (req: FastifyRequest, artifact: MetadataArtifact): void => {
-    const stored = loadStored(kernel).find((candidate) => candidate.name === artifact.name);
+  const assertArtifactTransition = (req: FastifyRequest, artifact: MetadataArtifact, snapshot = indexStored(loadStored(kernel))): void => {
+    const stored = snapshot.get(artifact.name);
     if (stored) {
       assertScope(req, { kind: stored.kind, name: stored.name, app: 'app' in stored ? stored.app : undefined });
       if (stored.kind !== artifact.kind) {
@@ -212,13 +234,14 @@ export function registerDesignerRoutes(
     }
   };
 
-  const assertChangeSetScope = (req: FastifyRequest, changeSet: MetadataChangeSet): void => {
+  const assertChangeSetScope = (req: FastifyRequest, changeSet: MetadataChangeSet, artifacts: MetadataArtifact[]): void => {
+    const snapshot = indexStored(artifacts);
     for (const operation of changeSet.operations) {
       if (operation.op === 'upsert') {
         assertExplicitPlacement(operation.artifact);
-        assertArtifactTransition(req, operation.artifact);
+        assertArtifactTransition(req, operation.artifact, snapshot);
       }
-      const stored = loadStored(kernel).find((artifact) => artifact.name === operation.name);
+      const stored = snapshot.get(operation.name);
       const artifact = operation.op === 'upsert' ? operation.artifact : stored;
       assertScope(req, { kind: operation.kind, name: operation.name, app: artifact && 'app' in artifact ? artifact.app : undefined });
     }
@@ -549,22 +572,23 @@ export function registerDesignerRoutes(
     assertScope(req, { kind: pkg.scope.type === 'app' ? 'app' : undefined, name: pkg.scope.app, app: pkg.scope.app });
 
     const stored = loadStored(kernel);
+    const snapshot = indexStored(stored);
     const incomingNames = new Set<string>();
     let operations: MetadataChangeSet['operations'] = [];
     if (pkg.scope.type === 'models') {
       try { operations = modelPackageOperations(pkg, stored); } catch (error) { return reply.status(422).send({ error: (error as Error).message }); }
       for (const operation of operations) if (operation.op === 'upsert') {
-        assertExplicitPlacement(operation.artifact); assertArtifactTransition(req, operation.artifact);
+        assertExplicitPlacement(operation.artifact); assertArtifactTransition(req, operation.artifact, snapshot);
         const diagnostics = validateMetadataArtifact(operation.artifact);
         if (diagnostics.length) return reply.status(422).send({ error: `Invalid artifact '${operation.name}'`, diagnostics });
-        if (operation.artifact.kind !== 'app' && !stored.some((a) => a.name === operation.name) && kernel.appForArtifact(operation.name)) return reply.status(422).send({ error: `File-based artifact '${operation.name}' cannot be replaced by a deployment` });
+        if (operation.artifact.kind !== 'app' && !snapshot.has(operation.name) && kernel.appForArtifact(operation.name)) return reply.status(422).send({ error: `File-based artifact '${operation.name}' cannot be replaced by a deployment` });
       }
     }
     for (const raw of pkg.scope.type === 'models' ? [] : pkg.artifacts) {
       const artifact = raw.kind === 'app'
-        ? mergeAppManifest(stored.find((candidate) => candidate.kind === 'app' && candidate.name === raw.name), raw)
+        ? mergeAppManifest(snapshot.get(raw.name), raw)
         : raw;
-      assertArtifactTransition(req, artifact);
+      assertArtifactTransition(req, artifact, snapshot);
       assertExplicitPlacement(artifact);
       if (incomingNames.has(artifact.name)) return reply.status(422).send({ error: `Duplicate artifact '${artifact.name}' in package` });
       incomingNames.add(artifact.name);
@@ -590,13 +614,12 @@ export function registerDesignerRoutes(
     const preview = previewMetadataChangeSet(kernel, stored, changeSet, { allowScripts: true });
     assertExecutable(req, stored, preview.candidateArtifacts);
     if (!preview.valid) return reply.status(422).send(preview);
-    const previewId = randomUUID();
-    previews.set(previewId, { actor, expiresAt: Date.now() + 10 * 60_000, changeSet, preview });
+    const { previewId, expiresAt } = rememberPreview(actor, changeSet, preview);
     const { candidateArtifacts: _candidateArtifacts, ...safePreview } = preview;
     return {
       ...safePreview,
       previewId,
-      expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+      expiresAt,
       package: { scope: pkg.scope, frameworkVersion: pkg.frameworkVersion, exportedAt: pkg.exportedAt, artifactCount: pkg.artifacts.length },
       preservedModels: pkg.scope.type === 'models' ? (stored.find((a) => a.kind === 'app' && a.name === pkg.scope.app) as import('@emu/core').AppManifest | undefined)?.models?.filter((m) => pkg.scope.type === 'models' && !pkg.scope.models.some((selected) => selected.name === m.name)) ?? [] : [],
     };
@@ -604,18 +627,17 @@ export function registerDesignerRoutes(
 
   app.post<{ Body: MetadataChangeSet }>('/api/designer/change-sets/validate', (req, reply) => {
     const actor = requireDesigner(req);
-    assertChangeSetScope(req, req.body);
+    const stored = loadStored(kernel);
+    assertChangeSetScope(req, req.body, stored);
     const allowScripts = req.body.source === 'designer';
     const validationStartedAt = performance.now();
-    const stored = loadStored(kernel);
     const preview = previewMetadataChangeSet(kernel, stored, req.body, { allowScripts });
     lastMetadataValidationMs = performance.now() - validationStartedAt;
     assertExecutable(req, stored, preview.candidateArtifacts);
     if (!preview.valid) return reply.status(422).send(preview);
-    const previewId = randomUUID();
-    previews.set(previewId, { actor, expiresAt: Date.now() + 10 * 60_000, changeSet: req.body, preview });
+    const { previewId, expiresAt } = rememberPreview(actor, req.body, preview);
     const { candidateArtifacts: _candidateArtifacts, ...safePreview } = preview;
-    return { ...safePreview, previewId, expiresAt: new Date(Date.now() + 10 * 60_000).toISOString() };
+    return { ...safePreview, previewId, expiresAt };
   });
 
   app.post<{ Body: { previewId?: string; confirmation?: boolean; confirmHighRisk?: boolean } }>(
@@ -623,14 +645,15 @@ export function registerDesignerRoutes(
     (req, reply) => {
       const actor = requireDesigner(req);
       if (!req.body?.confirmation) return reply.status(400).send({ error: 'Human confirmation is required' });
+      prunePreviews();
       const cached = req.body.previewId ? previews.get(req.body.previewId) : undefined;
-      if (!cached || cached.expiresAt < Date.now()) return reply.status(410).send({ error: 'Preview expired; validate the change set again' });
+      if (!cached) return reply.status(410).send({ error: 'Preview expired; validate the change set again' });
       if (cached.actor !== actor) return reply.status(403).send({ error: 'Preview belongs to another user' });
       if (cached.preview.diff.some((item) => item.highRisk) && !req.body.confirmHighRisk) {
         return reply.status(400).send({ error: 'High-risk changes require separate confirmation' });
       }
-      assertChangeSetScope(req, cached.changeSet);
       const stored = loadStored(kernel);
+      assertChangeSetScope(req, cached.changeSet, stored);
       if (metadataRevision(stored) !== cached.preview.baseRevision) {
         return reply.status(409).send({ error: 'Workspace changed; validate the change set again' });
       }
