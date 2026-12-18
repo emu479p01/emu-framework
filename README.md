@@ -4,7 +4,7 @@
 
 EmuFramework is a metadata-driven TypeScript framework for building and operating business applications. This repository contains the framework source, tests, container definitions, and release tooling. Installation guides, tutorials, usage instructions, and detailed reference material live in the separate [EmuFramework documentation repository](https://github.com/emu479p01/emu-framework-docs).
 
-Current framework version: **1.4.7**
+Current framework version: **1.4.8**
 
 ## What it provides
 
@@ -41,38 +41,38 @@ New framework releases use exactly three components: **`Major.Minor.Patch`**.
 The latest canonical English release note remains below because the release workflow copies this marked block into the GitHub Release. The [release-note archive](release-notes/README.md) contains historical notes and guidance for future releases.
 
 <!-- release-notes:start -->
-## PU — EmuFramework v1.4.7
+## PU — EmuFramework v1.4.8
 
 ### Summary
 
-This patch keeps saved Designer changes in sync with the running application and reduces memory use when checking export sizes.
+Designer previews large app imports faster when the app is already installed. Reimporting an unchanged export now shows zero changes.
 
 ### Improvements
 
-- Table, Data Entity, view CSV and report PDF exports check for a row beyond the limit without loading the entire first batch. Download limits and truncation warnings stay the same.
+- Designer reads stored metadata once for each batch of ownership checks during preview, validation and apply.
+- Each user can keep three pending previews across package imports and change sets. A fourth preview replaces the oldest. Unused previews expire after ten minutes.
 
 ### Fixes
 
-- Designer returns HTTP 422 if it cannot apply an artifact or app deletion, a model edit or a model deletion. The previously saved metadata stays in place.
-- Schema synchronization retries removal of obsolete framework-managed indexes. A removed unique index can stop blocking valid records even when the table definition has not changed again.
+- Identical artifacts no longer appear as updates or generate schema effects. Reordering object keys alone does not count as an edit.
+- Importing an app no longer adds empty dependency or model lists when both manifests omit them.
 
 ### Breaking changes and migration
 
-No manual migration is required. Clients that automate Designer changes should handle HTTP 422 and correct the reported error before retrying.
+No database migration is required. If a preview expires or is replaced, preview the package again before applying it.
 
 ### Upgrade notes
 
 1. Back up the data and Designer databases, attachments and archive storage together.
-2. Upgrade both container images to 1.4.7. For source installations use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
-3. Review startup diagnostics and verify the expected unique constraints on a database copy.
+2. Upgrade both container images to 1.4.8. For source installations use Node.js 24.22.3 and pnpm 11.25.0 and run `pnpm install --frozen-lockfile`.
 
 ### Validation
 
-Run `pnpm check:release`, `pnpm typecheck`, `pnpm test` and `pnpm build`. Check a Designer change and an export near the configured row limit.
+Run `pnpm check:release`, `pnpm typecheck`, `pnpm test` and `pnpm build`. Export an installed app and preview the same file. Verify that only edited artifacts appear when you repeat the test with a modified package.
 
 ### Known issues
 
-Custom indexes with the same name and exact SQL format as framework indexes cannot be distinguished automatically. Review such indexes before upgrading. Older CSV packages cannot distinguish a literal apostrophe before a formula from one added by the exporter.
+Preview and apply still run on the server’s main thread. Large or complex packages can temporarily delay other requests.
 <!-- release-notes:end -->
 
 ## Repository structure

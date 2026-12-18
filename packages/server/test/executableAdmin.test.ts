@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import type { Kernel, MetadataArtifact } from '@emu/core';
 import { buildServer } from '../src/server.js';
@@ -74,6 +74,35 @@ describe('executable metadata requires FW_SystemAdminRole', () => {
     }
     developer = await customizer('developer', 'web');
     outsider = await customizer('outsider', 'other');
+  });
+
+  it('shares the three-preview limit across import and validate while isolating actors', async () => {
+    const apply = (headers: Auth, previewId: string) => app.inject({
+      method: 'POST', url: '/api/designer/change-sets/apply', headers, payload: { previewId, confirmation: true },
+    });
+    const first = await importPackage(admin, await exportApp());
+    expect(first.statusCode).toBe(200);
+    const other = await validate(developer, [upsert(form)]);
+    expect(other.statusCode).toBe(200);
+    for (let i = 0; i < 3; i++) {
+      expect((await validate(admin, [upsert(form)])).statusCode).toBe(200);
+    }
+    expect((await apply(admin, first.json().previewId)).statusCode).toBe(410);
+    expect((await apply(admin, other.json().previewId)).statusCode).toBe(403);
+    expect((await apply(developer, other.json().previewId)).statusCode).toBe(200);
+  });
+
+  it('expires unused previews even when the user stays signed in', async () => {
+    const preview = await validate(admin, [upsert(form)]);
+    expect(preview.statusCode).toBe(200);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 601_000);
+    try {
+      const response = await app.inject({ method: 'POST', url: '/api/designer/change-sets/apply', headers: admin,
+        payload: { previewId: preview.json().previewId, confirmation: true } });
+      expect(response.statusCode).toBe(410);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('reports whether the user may change executable metadata', async () => {

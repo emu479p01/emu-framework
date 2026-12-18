@@ -1,4 +1,4 @@
-export const CORE_VERSION = '1.4.7';
+export const CORE_VERSION = '1.4.8';
 
 export {
   Kernel,
