@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { licenseBytes, type Kernel, type AnyMeta, type MetadataArtifact } from '@emu/core';
@@ -33,6 +33,19 @@ describe('v1.3 selected-model deployments and licensing administration', () => {
   const preview = async (pkg: MetadataPackage) => { const input=upload(pkg); return app.inject({method:'POST',url:'/api/designer/packages/import/preview',...input,headers:{...auth,...input.headers}}); };
   const apply = (previewId: string) => app.inject({method:'POST',url:'/api/designer/change-sets/apply',headers:auth,payload:{previewId,confirmation:true,confirmHighRisk:true}});
   async function exported(mode='vendor',models=['Base']) { const result=await app.inject({method:'POST',url:'/api/designer/packages/models/sample/export',headers:auth,payload:{mode,models}}); expect(result.statusCode,result.body).toBe(200); return result.json() as MetadataPackage; }
+
+  it('reads one stored snapshot when previewing an unchanged selection of models', async () => {
+    const pkg = await exported('promotion', ['Base', 'Custom']);
+    const read = vi.spyOn(kernel, 'designerContext');
+    try {
+      const result = await preview(pkg);
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.json()).toMatchObject({ diff: [], schemaEffects: [], nextRevision: result.json().baseRevision });
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      read.mockRestore();
+    }
+  });
 
   it('updates vendor models without changing customer models, app settings or rows',async () => {
     const pkg=await exported();

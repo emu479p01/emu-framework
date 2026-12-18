@@ -23,6 +23,11 @@ describe('metadata packages', () => {
     expect(() => parseMetadataPackage({ ...pkg, frameworkVersion: '9.9.9' })).toThrow(/checksum/i);
   });
 
+  it('does not normalize repeated dependencies when reimporting the same manifest', () => {
+    const manifest = { kind: 'app', name: 'sales', dependsOn: ['base', 'base'], models: [] } as MetadataArtifact;
+    expect(mergeAppManifest(manifest, structuredClone(manifest))).toEqual(manifest);
+  });
+
   it('merges model definitions without deleting local models', () => {
     const existing = { kind: 'app', name: 'sales', dependsOn: ['base'], models: [{ name: 'Local', layer: 'CUS' }] } as MetadataArtifact;
     const incoming = { kind: 'app', name: 'sales', dependsOn: ['shared'], models: [{ name: 'Core', layer: 'ISV' }] } as MetadataArtifact;
@@ -51,6 +56,19 @@ describe('metadata package API', () => {
     expect(createdMenu.statusCode, createdMenu.body).toBe(200);
   });
 
+  it('round-trips a self-export without manufacturing a manifest update', async () => {
+    const exported = await app.inject({ method: 'GET', url: '/api/designer/packages/app/sales/export', headers: auth });
+    const { boundary, body } = multipartPackage(exported.rawPayload);
+    const preview = await app.inject({ method: 'POST', url: '/api/designer/packages/import/preview',
+      headers: { ...auth, 'content-type': `multipart/form-data; boundary=${boundary}` }, payload: body });
+    expect(preview.statusCode).toBe(200);
+    expect(preview.json()).toMatchObject({ diff: [], schemaEffects: [], nextRevision: preview.json().baseRevision });
+    const applied = await app.inject({ method: 'POST', url: '/api/designer/change-sets/apply', headers: auth,
+      payload: { previewId: preview.json().previewId, confirmation: true } });
+    expect(applied.statusCode).toBe(200);
+    expect(applied.json()).toMatchObject({ diff: [], revision: preview.json().baseRevision });
+  });
+
   it('exports, previews, and merges an app package', async () => {
     const exported = await app.inject({ method: 'GET', url: '/api/designer/packages/app/sales/export', headers: auth });
     expect(exported.statusCode).toBe(200);
@@ -66,7 +84,7 @@ describe('metadata package API', () => {
     const preview = await app.inject({ method: 'POST', url: '/api/designer/packages/import/preview',
       headers: { ...auth, 'content-type': `multipart/form-data; boundary=${boundary}` }, payload: body });
     expect(preview.statusCode).toBe(200);
-    expect(preview.json().diff).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'SALES_Thing', op: 'update' })]));
+    expect(preview.json().diff).toEqual([expect.objectContaining({ name: 'SALES_Thing', op: 'update' })]);
     const applied = await app.inject({ method: 'POST', url: '/api/designer/change-sets/apply', headers: auth,
       payload: { previewId: preview.json().previewId, confirmation: true } });
     expect(applied.statusCode).toBe(200);
