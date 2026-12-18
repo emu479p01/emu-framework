@@ -23,6 +23,11 @@ describe('metadata packages', () => {
     expect(() => parseMetadataPackage({ ...pkg, frameworkVersion: '9.9.9' })).toThrow(/checksum/i);
   });
 
+  it('does not normalize repeated dependencies when reimporting the same manifest', () => {
+    const manifest = { kind: 'app', name: 'sales', dependsOn: ['base', 'base'], models: [] } as MetadataArtifact;
+    expect(mergeAppManifest(manifest, structuredClone(manifest))).toEqual(manifest);
+  });
+
   it('merges model definitions without deleting local models', () => {
     const existing = { kind: 'app', name: 'sales', dependsOn: ['base'], models: [{ name: 'Local', layer: 'CUS' }] } as MetadataArtifact;
     const incoming = { kind: 'app', name: 'sales', dependsOn: ['shared'], models: [{ name: 'Core', layer: 'ISV' }] } as MetadataArtifact;

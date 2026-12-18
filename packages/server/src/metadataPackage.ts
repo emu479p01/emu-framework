@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { MetadataArtifact, MetadataChangeSet, AppManifest } from '@emu/core';
 
 export const METADATA_PACKAGE_FORMAT = 'emuframework-metadata';
@@ -112,6 +113,8 @@ export function modelPackageOperations(pkg: MetadataPackage, current: MetadataAr
 
 export function mergeAppManifest(existing: MetadataArtifact | undefined, incoming: MetadataArtifact): MetadataArtifact {
   if (incoming.kind !== 'app' || !existing || existing.kind !== 'app') return incoming;
+  // Preserve even repeated dependencies on a self-export. A merge would deduplicate them.
+  if (isDeepStrictEqual(existing, incoming)) return incoming;
   const oldModels = Array.isArray(existing.models) ? existing.models : [];
   const newModels = Array.isArray(incoming.models) ? incoming.models : [];
   const models = new Map(oldModels.map((model) => [model.name, model]));
