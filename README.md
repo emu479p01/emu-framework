@@ -2,6 +2,9 @@
 
 # EmuFramework
 
+> [!WARNING]
+> **EmuFramework is retired.** Use [Formalys](https://github.com/emu479p01/formalys) instead.
+
 EmuFramework is a metadata-driven TypeScript framework for building and operating business applications. This repository contains the framework source, tests, container definitions, and release tooling. Installation guides, tutorials, usage instructions, and detailed reference material live in the separate [EmuFramework documentation repository](https://github.com/emu479p01/emu-framework-docs).
 
 Current framework version: **1.4.8**
